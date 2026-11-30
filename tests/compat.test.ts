@@ -106,6 +106,81 @@ function streamResponse(protocol: string, serviceTier = 'priority') {
             },
           },
         ]
+  return eventStream(events)
+}
+
+// A model may respond with a normal function call, not a hosted agent event.
+function delegationResponse(protocol: string) {
+  const args = JSON.stringify({
+    description: 'Check independent facts',
+    prompt: 'Verify the fixture.',
+  })
+  const fn = {
+    type: 'function_call',
+    id: 'fc_1',
+    call_id: 'call_1',
+    name: 'subagent',
+    arguments: args,
+    status: 'completed',
+  }
+  if (protocol === 'openai-responses') {
+    const response = {
+      id: 'resp_1',
+      model: 'gpt-mode-v2',
+      status: 'completed',
+      output: [fn],
+    }
+    return eventStream([
+      { type: 'response.created', response: { ...response, output: [] } },
+      {
+        type: 'response.output_item.added',
+        output_index: 0,
+        item: { ...fn, arguments: '', status: 'in_progress' },
+      },
+      {
+        type: 'response.function_call_arguments.delta',
+        output_index: 0,
+        item_id: fn.id,
+        delta: args,
+      },
+      { type: 'response.output_item.done', output_index: 0, item: fn },
+      { type: 'response.completed', response },
+    ])
+  }
+  const chunk = {
+    id: 'chat_1',
+    object: 'chat.completion.chunk',
+    model: 'gpt-mode-v2',
+  }
+  return eventStream([
+    {
+      ...chunk,
+      choices: [
+        {
+          index: 0,
+          delta: {
+            role: 'assistant',
+            tool_calls: [
+              {
+                index: 0,
+                id: fn.call_id,
+                type: 'function',
+                function: { name: fn.name, arguments: args },
+              },
+            ],
+          },
+          finish_reason: null,
+        },
+      ],
+    },
+    {
+      ...chunk,
+      choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+    },
+  ])
+}
+
+function eventStream(events: readonly unknown[]) {
   return new Response(
     events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') +
       'data: [DONE]\n\n',
@@ -148,7 +223,7 @@ describe('native SDK protocol boundary', () => {
       const dispose = installNativeAdapterBridge(adapter, () => ({
         model: { provider: 'fixture', id: 'alias', name: 'Alias' },
         tierOnly: true,
-        preserveReasoning: true,
+        resolveReasoning: () => ({ kind: 'native' }),
         prepare,
       }))
       try {
@@ -197,7 +272,10 @@ describe('native SDK protocol boundary', () => {
         }
         const dispose = installNativeAdapterBridge(adapter, () => ({
           model: { provider: 'fixture', id: 'gpt-alias', name: 'GPT alias' },
-          preserveReasoning,
+          resolveReasoning: () =>
+            preserveReasoning
+              ? { kind: 'native' }
+              : { kind: 'mapped', effort: null, ultra: false },
           prepare: () => ({ payload, manualUltrafast, observe() {} }),
         }))
         try {
@@ -680,6 +758,10 @@ describe('built plugin and official transport integration', () => {
             id: 'gpt-native-disabled-effort',
             reasoningEfforts: { medium: 'medium', high: 'none' },
           },
+          { id: 'gpt-native-bad-wire', reasoningEfforts: { high: 'ultra' } },
+          { id: 'gpt-mode-v1' },
+          { id: 'gpt-mode-v2' },
+          { id: 'gpt-mode-disabled' },
           { id: 'gpt-4o' },
           { id: 'gpt-6.2-sol' },
           { id: 'gpt-6.2-astra' },
@@ -703,6 +785,7 @@ describe('built plugin and official transport integration', () => {
                   'ultra',
                 ].map((id) => ({ id, label: id, wireValue: id })),
                 defaultReasoningId: 'high',
+                multiAgentReasoningEffort: 'max',
               },
             }),
           },
@@ -749,21 +832,43 @@ describe('built plugin and official transport integration', () => {
                   {
                     id: 'gpt-custom',
                     reasoning_supported_efforts: ['max', 'ultra'],
+                    multi_agent_version: 'v2',
+                    multi_agent_reasoning_effort: 'max',
                     service_tiers: ['default', 'priority', 'ultrafast'],
                   },
                   { id: 'gpt-unreported' },
+                  ...['v1', 'v2', 'disabled'].map((version) => ({
+                    id: `gpt-mode-${version}`,
+                    multi_agent_version: version,
+                    multi_agent_reasoning_effort: 'high',
+                    supported_reasoning_levels: ['high', 'max', 'ultra'].map(
+                      (effort) => ({ effort }),
+                    ),
+                    default_reasoning_level: 'ultra',
+                  })),
                   { id: 'gpt-4o' },
                   { id: 'gpt-6.2-sol' },
                   { id: 'gpt-6.2-astra' },
                 ],
               }),
             )
-          requests.push(
-            JSON.parse(String(init!.body)) as Record<string, unknown>,
-          )
+          const body = JSON.parse(String(init!.body))
+          requests.push(body)
+          if ((body.reasoning?.effort ?? body.reasoning_effort) === 'ultra') {
+            return Response.json(
+              {
+                error: {
+                  code: 'invalid_value',
+                  message: "Invalid value: 'ultra'",
+                },
+              },
+              { status: 400 },
+            )
+          }
+          if (body.model === 'gpt-mode-v2') return delegationResponse(protocol)
           return streamResponse(
             protocol,
-            String(requests.at(-1)!.service_tier ?? 'default'),
+            String(body.service_tier ?? 'default'),
           )
         }),
       )
@@ -795,7 +900,7 @@ describe('built plugin and official transport integration', () => {
       ).toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
       expect(call.model.reasoning?.efforts).toContainEqual({
         id: 'high',
-        name: 'high → Max',
+        name: 'high',
       })
       expect(call.model.reasoning?.defaultEffort).toBe('high')
       const tools = [
@@ -844,30 +949,51 @@ describe('built plugin and official transport integration', () => {
       )
       if (protocol === 'openai-responses')
         expect(requests[0]!.reasoning).toMatchObject({
-          effort: 'ultra',
+          effort: 'max',
           summary: 'auto',
         })
-      else expect(requests[0]!.reasoning_effort).toBe('ultra')
-      for (const [model, selection, expected] of [
-        ['gpt-custom', 'high', 'max'],
-        ['gpt-custom', undefined, 'max'],
-        ['gpt-unreported', 'ultra', 'high'],
-        ['gpt-native-disabled-effort', 'ultra', 'medium'],
-      ]) {
-        const alias = await adapter!.prepareCall('fixture', model!)
-        for await (const _ of alias.stream({
+      else expect(requests[0]!.reasoning_effort).toBe('max')
+      expect(JSON.stringify(requests[0])).toContain('proactively delegate')
+      for (const [model, selection, expected, proactive] of [
+        ['gpt-custom', 'high', 'high', false],
+        ['gpt-custom', undefined, 'high', false],
+        ['gpt-unreported', 'ultra', 'ultra', false],
+        ['gpt-native-disabled-effort', 'ultra', 'ultra', false],
+        ['gpt-native-bad-wire', 'high', 'ultra', false],
+        ['gpt-native-bad-wire', 'max', 'max', false],
+        ['gpt-mode-v1', undefined, 'high', false],
+        ['gpt-mode-v2', undefined, 'high', true],
+        ['gpt-mode-disabled', 'ultra', 'high', false],
+      ] as const) {
+        const callPath =
+          model === 'gpt-mode-v2'
+            ? adapter!
+            : await adapter!.prepareCall('fixture', model)
+        const reply = []
+        for await (const chunk of callPath.stream({
           provider: 'fixture',
-          model: model!,
+          model,
           sessionId,
+          tools,
           ...(selection === undefined
             ? {}
             : { reasoningEffort: ReasoningEffortId(selection) }),
           messages: [
             { role: 'user', content: [{ type: 'text', text: 'hello' }] },
           ],
-        })) {
-        }
+        }))
+          reply.push(chunk)
+        if (model === 'gpt-mode-v2')
+          expect(reply).toContainEqual(
+            expect.objectContaining({
+              type: 'tool-call-delta',
+              name: 'subagent',
+            }),
+          )
         const payload = requests.at(-1)!
+        expect(JSON.stringify(payload).includes('proactively delegate')).toBe(
+          proactive,
+        )
         if (protocol === 'openai-responses')
           expect(payload.reasoning).toMatchObject({ effort: expected })
         else expect(payload.reasoning_effort).toBe(expected)
@@ -960,9 +1086,10 @@ describe('built plugin and official transport integration', () => {
           ],
         })) {
         }
+        const wire = level === 'ultra' ? 'max' : level
         if (protocol === 'openai-responses')
-          expect(requests.at(-1)!.reasoning).toMatchObject({ effort: level })
-        else expect(requests.at(-1)!.reasoning_effort).toBe(level)
+          expect(requests.at(-1)!.reasoning).toMatchObject({ effort: wire })
+        else expect(requests.at(-1)!.reasoning_effort).toBe(wire)
         expect(requests.at(-1)!.service_tier).toBe('priority')
       }
       await service.setSpeed(sessionId, 'fixture', 'gpt-local-only', 'default')
@@ -979,8 +1106,8 @@ describe('built plugin and official transport integration', () => {
       }
       expect(requests.at(-1)!.service_tier).toBe('default')
       if (protocol === 'openai-responses')
-        expect(requests.at(-1)!.reasoning).toMatchObject({ effort: 'ultra' })
-      else expect(requests.at(-1)!.reasoning_effort).toBe('ultra')
+        expect(requests.at(-1)!.reasoning).toMatchObject({ effort: 'max' })
+      else expect(requests.at(-1)!.reasoning_effort).toBe('max')
       expect(
         service.speed(sessionId, 'fixture', 'gpt-local-only'),
       ).toMatchObject({
@@ -1013,12 +1140,22 @@ describe('built plugin and official transport integration', () => {
         'xhigh',
       )
       const astra = await adapter!.prepareCall('fixture', 'gpt-6.2-astra')
-      for (const effort of ['high', 'xhigh', 'max', 'ultra']) {
+      for (const [effort, available, delegates] of [
+        ['high', tools, false],
+        ['xhigh', tools, false],
+        ['max', tools, false],
+        ['ultra', tools.slice(0, 1), false],
+        ['ultra', [], false],
+        ['ultra', tools, true],
+        ['max', tools, false],
+      ] as const) {
         const chunks = []
         for await (const chunk of astra.stream({
           provider: 'fixture',
           model: 'gpt-6.2-astra',
           sessionId,
+          tools: [...available],
+          system: 'Keep the original instructions.',
           reasoningEffort: ReasoningEffortId(effort),
           messages: [
             { role: 'user', content: [{ type: 'text', text: 'hello' }] },
@@ -1031,21 +1168,28 @@ describe('built plugin and official transport integration', () => {
         })
         const payload = requests.at(-1)!
         expect(payload.model).toBe('gpt-6.2-astra')
+        expect(JSON.stringify(payload)).toContain(
+          'Keep the original instructions.',
+        )
+        expect(JSON.stringify(payload).includes('proactively delegate')).toBe(
+          delegates,
+        )
+        const wire = effort === 'ultra' ? 'xhigh' : effort
         if (protocol === 'openai-responses')
-          expect(payload.reasoning).toMatchObject({ effort })
-        else expect(payload.reasoning_effort).toBe(effort)
+          expect(payload.reasoning).toMatchObject({ effort: wire })
+        else expect(payload.reasoning_effort).toBe(wire)
       }
       const solRow = profile.models.find(({ id }) => id === 'gpt-6.2-sol')!
       Object.assign(solRow, { reasoningEfforts: { high: 'native-high' } })
       expect(
-        service.capture('fixture', 'gpt-6.2-sol', {
-          provider: 'fixture',
-          id: 'gpt-6.2-sol',
-          name: sol.model.name,
-        }),
-      ).toMatchObject({
-        preserveReasoning: true,
-      })
+        service
+          .capture('fixture', 'gpt-6.2-sol', {
+            provider: 'fixture',
+            id: 'gpt-6.2-sol',
+            name: sol.model.name,
+          })
+          ?.resolveReasoning({ reasoningEffort: 'high' }),
+      ).toMatchObject({ kind: 'mapped', effort: 'native-high' })
       const settingsView = ctx.settings.describe()[0]!.value as any
       expect(
         settingsView.providers.fixture.models.find(

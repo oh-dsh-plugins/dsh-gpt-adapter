@@ -1,4 +1,6 @@
 import { symbols } from '@deepseek-ai/cordis'
+import { ultraContext } from './codex-ultra.js'
+import { installCallReasoningBridge } from './call-reasoning.js'
 import type { NativeExtension } from './host.js'
 import type { PreparedGptRequest } from './types.js'
 
@@ -12,6 +14,28 @@ type Snapshot = {
     [key: string]: any
   }
 }
+/** An older SDK call may have recorded the UI token as a provider effort.
+ * It has no trustworthy historical wire value; do not replay that update. */
+function withoutLegacyResponsesEffort<T extends { messages?: readonly any[] }>(
+  context: T,
+): T {
+  if (
+    !context.messages?.some(
+      (m) => m.role === 'assistant' && m.providerThinkingLevel === 'ultra',
+    )
+  )
+    return context
+  return {
+    ...context,
+    messages: context.messages.map((m) => {
+      if (m.role !== 'assistant' || m.providerThinkingLevel !== 'ultra')
+        return m
+      const { providerThinkingLevel: _, ...message } = m
+      return message
+    }),
+  }
+}
+
 type NativeModel = {
   api?: string
   thinkingLevelMap?: Record<string, string | null>
@@ -76,11 +100,22 @@ export function installNativeAdapterBridge(
       ReturnType<typeof patch> | undefined) ?? patch(prototype)
   if (state.owners.has(runtime))
     throw new Error('A GPT adapter bridge already owns this LLM service')
+  let disposeCallBridge: () => void
+  try {
+    disposeCallBridge = installCallReasoningBridge(
+      runtime,
+      (info) => state.managedModels.get(info) === capture,
+    )
+  } catch (error) {
+    if (!state.owners.size) state.restore()
+    throw error
+  }
   state.owners.set(runtime, capture)
   let active = true
   return () => {
     if (!active) return
     active = false
+    disposeCallBridge()
     state.owners.delete(runtime)
     if (!state.owners.size) state.restore()
   }
@@ -88,6 +123,12 @@ export function installNativeAdapterBridge(
 
 function patch(prototype: NativeAdapter) {
   const owners = new Map<Runtime, Capture>()
+  const managedModels = new WeakMap<object, Capture>()
+  const capturedModel = (capture: Capture, extension: NativeExtension) => {
+    if (extension.tierOnly === false)
+      managedModels.set(extension.model, capture)
+    return extension.model
+  }
   function owner(
     adapter: NativeAdapter,
     provider: string,
@@ -113,21 +154,28 @@ function patch(prototype: NativeAdapter) {
     if (typeof method !== 'function')
       throw new Error('Unsupported DSH Pi AI adapter')
 
-  function stream(
+  async function* stream(
     adapter: NativeAdapter,
     options: any,
     snapshot: Snapshot,
     extension: NativeExtension | undefined,
     base: any,
   ): AsyncIterable<any> {
-    if (!extension)
-      return original.streamWithSnapshot.call(adapter, options, snapshot)
-    // Keep the original validation on a level it already knows; the selected
-    // native wire value is applied at the SDK payload boundary below.
-    const fallback =
-      base.reasoning?.defaultEffort ?? base.reasoning?.efforts?.[0]?.id
+    if (!extension) {
+      yield* original.streamWithSnapshot.call(adapter, options, snapshot)
+      return
+    }
+    // A native selection validates and dispatches by its original id. A
+    // mapped selection already owns the physical value; DSH only needs a
+    // valid placeholder to enter its normal dispatch and cancellation path.
+    const reasoning = extension.resolveReasoning(options)
+    const mapped = reasoning.kind === 'mapped'
+    const nativeEffort =
+      reasoning.kind === 'native'
+        ? reasoning.id
+        : (base.reasoning?.defaultEffort ?? base.reasoning?.efforts?.[0]?.id)
     const profiles = new Map(snapshot.profiles)
-    if (!extension.preserveReasoning)
+    if (mapped)
       profiles.set(options.provider, {
         ...profiles.get(options.provider),
         reasoning: undefined,
@@ -154,33 +202,42 @@ function patch(prototype: NativeAdapter) {
             // model (notably the built-in Anthropic provider).
             if (extension.tierOnly && model.api !== 'openai-responses')
               return target.streamSimple(model, context, settings)
-            const call = extension.prepare(options)
-            const payload = { ...call.payload } as PreparedGptRequest
+            const call = extension.prepare(options, reasoning)
+            const {
+              reasoning: _responses,
+              reasoning_effort: _completions,
+              ...payload
+            } = call.payload as PreparedGptRequest
             const omitManualTier =
               call.manualUltrafast && model.api !== 'openai-responses'
             if (omitManualTier) delete payload.service_tier
             if (extension.tierOnly && payload.service_tier === undefined)
               return target.streamSimple(model, context, settings)
-            const send = extension.preserveReasoning
-              ? target.streamSimple.bind(target)
-              : target.stream.bind(target)
+            const send = mapped
+              ? target.stream.bind(target)
+              : target.streamSimple.bind(target)
             return send(
-              extension.preserveReasoning
-                ? model
-                : {
+              mapped
+                ? {
                     ...model,
-                    reasoning: Boolean(
-                      payload.reasoning || payload.reasoning_effort,
-                    ),
-                  },
-              context,
+                    reasoning: reasoning.effort !== null,
+                    thinkingLevelMap: undefined,
+                  }
+                : model,
+              ultraContext(
+                extension.omitLegacyUltraReplay &&
+                  model.api === 'openai-responses' &&
+                  model.compat?.supportsMidConvoEffort
+                  ? withoutLegacyResponsesEffort(context)
+                  : context,
+                call.proactiveUltra === true,
+              ),
               {
                 ...settings,
-                ...(!extension.preserveReasoning
-                  ? {
-                      reasoningEffort:
-                        payload.reasoning?.effort ?? payload.reasoning_effort,
-                    }
+                // The SDK owns Responses serialization, including the choice
+                // between top-level effort and a session configuration update.
+                ...(mapped
+                  ? { reasoningEffort: reasoning.effort ?? undefined }
                   : {}),
                 ...(omitManualTier
                   ? {}
@@ -199,18 +256,15 @@ function patch(prototype: NativeAdapter) {
                         ? { ...tool, strict: false }
                         : tool,
                     )
-                  if (extension.preserveReasoning)
-                    return { ...next, ...payload }
-                  const reasoning = payload.reasoning
-                    ? { ...next.reasoning, ...payload.reasoning }
-                    : undefined
-                  delete next.reasoning
-                  delete next.reasoning_effort
-                  return {
-                    ...next,
-                    ...payload,
-                    ...(reasoning ? { reasoning } : {}),
+                  if (mapped && model.api === 'openai-completions') {
+                    // GPT adaptation explicitly owns this Chat Completions
+                    // field, including for gateways with no SDK effort hint.
+                    delete next.reasoning
+                    delete next.reasoning_effort
+                    if (reasoning.effort !== null)
+                      next.reasoning_effort = reasoning.effort
                   }
+                  return { ...next, ...payload }
                 },
                 onProviderStreamEvent: call.observe,
               },
@@ -220,15 +274,9 @@ function patch(prototype: NativeAdapter) {
         return typeof value === 'function' ? value.bind(target) : value
       },
     })
-    const requested = options.reasoningEffort
-    const nativeEffort = extension.preserveReasoning
-      ? typeof requested === 'string'
-        ? (extension.nativeReasoningId?.(requested) ?? requested)
-        : requested
-      : fallback
-    return original.streamWithSnapshot.call(
+    yield* original.streamWithSnapshot.call(
       adapter,
-      nativeEffort === requested
+      nativeEffort === options.reasoningEffort
         ? options
         : { ...options, reasoningEffort: nativeEffort },
       { ...snapshot, profiles, models },
@@ -242,15 +290,15 @@ function patch(prototype: NativeAdapter) {
     model: string,
   ) {
     const base = original.modelInfo.call(this, snapshot, provider, model)
-    return (
-      owner(this, provider)?.(
-        provider,
-        model,
-        base,
-        snapshot,
-        protocolOf(snapshot, provider, model),
-      )?.model ?? base
+    const capture = owner(this, provider)
+    const extension = capture?.(
+      provider,
+      model,
+      base,
+      snapshot,
+      protocolOf(snapshot, provider, model),
     )
+    return capture && extension ? capturedModel(capture, extension) : base
   }
   function prepareCall(
     this: NativeAdapter,
@@ -273,7 +321,7 @@ function patch(prototype: NativeAdapter) {
     if (!extension)
       return original.prepareCall.call(this, provider, model, signal)
     return Promise.resolve({
-      model: extension?.model ?? base,
+      model: capturedModel(capture, extension),
       stream: (options: any) =>
         stream(this, options, snapshot, extension, base),
     })
@@ -302,7 +350,7 @@ function patch(prototype: NativeAdapter) {
       base,
     )
   }
-  const state = { owners, restore }
+  const state = { owners, managedModels, restore }
   Object.defineProperty(prototype, bridgeOwner, {
     configurable: true,
     value: state,

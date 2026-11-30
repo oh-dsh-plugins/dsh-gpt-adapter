@@ -1,4 +1,4 @@
-import { Context } from '@deepseek-ai/cordis'
+import { Context, symbols } from '@deepseek-ai/cordis'
 import { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import * as native from '@deepseek-ai/dsh-llm-pi-ai'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -84,7 +84,15 @@ it('keeps one prototype owner across isolated Cordis registrations and replaceme
     } as any)
     ctx.provide('credentials', {} as any)
     await ctx.plugin(LlmRuntime)
+    const service = ctx.get('llm')!
+    const llm = Reflect.get(service, symbols.original) ?? service
+    const admission = () => [llm.normalizeModelInfo, llm.resolveCallWithInfo]
+    const originalAdmission = admission()
     const first = await ctx.plugin(plugin, options)
+    const installedAdmission = admission()
+    installedAdmission.forEach((method, i) =>
+      expect(method).not.toBe(originalAdmission[i]),
+    )
     const owner = ctx.get('gptModels')
     const installed = methods()
     installed.forEach((method, i) => expect(method).not.toBe(original[i]))
@@ -94,6 +102,7 @@ it('keeps one prototype owner across isolated Cordis registrations and replaceme
       'already owns this LLM service',
     )
     expect(methods()).toEqual(installed)
+    expect(admission()).toEqual(installedAdmission)
     expect(ctx.get('gptModels')?.enabledProviders()).toEqual([])
     expect(owner?.enabledProviders()).toEqual([])
     expect(scoped.get('gptModels') === undefined).toBe(true)
@@ -103,10 +112,12 @@ it('keeps one prototype owner across isolated Cordis registrations and replaceme
     await first.dispose()
     expect(settingsUsers).toBe(0)
     expect(methods()).toEqual(original)
+    expect(admission()).toEqual(originalAdmission)
     const replacement = await scoped.plugin(plugin, options)
     expect(methods()[1]).not.toBe(original[1])
     await replacement.dispose()
     expect(methods()).toEqual(original)
+    expect(admission()).toEqual(originalAdmission)
   } finally {
     await ctx.fiber.dispose()
     vi.unstubAllEnvs()

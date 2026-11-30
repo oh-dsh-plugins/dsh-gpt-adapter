@@ -27,7 +27,7 @@ describe('GPT request bridge', () => {
       }),
     ).toEqual({
       model: 'gpt-6-astra',
-      reasoning: { effort: 'ultra' },
+      reasoning: { effort: 'xhigh' },
       service_tier: 'fast',
     })
   })

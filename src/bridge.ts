@@ -1,5 +1,6 @@
 import { capabilityForSelection } from './capabilities.js'
 import type {
+  GptProtocol,
   ModelCapabilities,
   PreparedGptRequest,
   RequestSelection,
@@ -16,6 +17,17 @@ export type GptRequestBridge = {
   prepare(selection: RequestSelection): PreparedGptRequest
 }
 
+export function encodeReasoning(
+  protocol: GptProtocol | undefined,
+  effort: string | null | undefined,
+) {
+  return effort == null
+    ? {}
+    : protocol === 'openai-completions'
+      ? { reasoning_effort: effort }
+      : { reasoning: { effort } }
+}
+
 export function createRequestBridge(
   provider: GptCapabilityProvider,
 ): GptRequestBridge {
@@ -29,14 +41,9 @@ export function createRequestBridge(
         selection.reasoningId,
         selection.serviceTier,
       )
-      const effort = resolved.reasoning?.wireValue
       return {
         model: selection.modelId,
-        ...(effort == null
-          ? {}
-          : selection.protocol === 'openai-completions'
-            ? { reasoning_effort: effort }
-            : { reasoning: { effort } }),
+        ...encodeReasoning(selection.protocol, resolved.reasoning?.wireValue),
         service_tier: resolved.serviceTier.wireValue,
       }
     },

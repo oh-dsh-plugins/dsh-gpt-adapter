@@ -42,6 +42,13 @@ export type ContextWindowWriter = (
   expected?: number,
 ) => Promise<void>
 
+function managesReasoning(capability: ModelCapabilities) {
+  return (
+    capability.reasoning.status !== 'unknown' &&
+    !capability.reasoning.nativeConfigured
+  )
+}
+
 export function projectModel(
   provider: string,
   model: JsonObject,
@@ -56,7 +63,7 @@ export function projectModel(
     ...(includeContext && validContextWindow(capability.contextWindow)
       ? { contextWindow: capability.contextWindow }
       : {}),
-    ...(capability.reasoning.status === 'unknown'
+    ...(!managesReasoning(capability)
       ? {}
       : {
           reasoningEfforts:
@@ -162,7 +169,7 @@ function nativeWrite(
             ownershipProfile,
           )
           if (
-            capability.reasoning.status !== 'unknown' &&
+            managesReasoning(capability) &&
             original &&
             JSON.stringify(model.reasoningEfforts) !==
               JSON.stringify(managed.reasoningEfforts)
@@ -215,7 +222,7 @@ function nativeWrite(
                 : { ...model, contextWindow: capability.contextWindow },
               profile,
             )
-          if (capability.reasoning.status !== 'unknown') {
+          if (managesReasoning(capability)) {
             if (original && Object.hasOwn(original, 'reasoningEfforts'))
               restored.reasoningEfforts = structuredClone(
                 original.reasoningEfforts,
@@ -343,7 +350,7 @@ export function installSettingsOverlay(
           if (capability) managed = true
           if (
             !capability ||
-            capability.reasoning.status === 'unknown' ||
+            !managesReasoning(capability) ||
             capability.reasoning.fallback
           )
             other = true

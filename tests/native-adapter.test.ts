@@ -26,7 +26,10 @@ async function outgoingPayload(
   }
   const dispose = installNativeAdapterBridge(adapter, () => ({
     model: { provider: 'fixture', id: 'gpt-fixture', name: 'GPT' },
-    preserveReasoning,
+    resolveReasoning: () =>
+      preserveReasoning
+        ? { kind: 'native' }
+        : { kind: 'mapped', effort: null, ultra: false },
     prepare: () => ({ payload: { service_tier: 'default' }, observe() {} }),
   }))
   try {

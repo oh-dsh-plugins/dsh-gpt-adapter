@@ -15,7 +15,7 @@ const config = {
 
 describe('native GPT parameter contract', () => {
   it.each(['openai-responses', 'openai-completions'] as const)(
-    'preserves Ultra and priority through %s',
+    'forwards unmapped Ultra and preserves priority through %s',
     async (protocol) => {
       const result = await synchronize(
         { ...config, protocol },

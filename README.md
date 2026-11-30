@@ -24,12 +24,12 @@ Plugin UI text, context presets, configuration descriptions, and plugin-owned va
 
 **Minimum version `DSH >=0.2.2-rc.1`.** The verified versions are listed below.
 
-Version `0.2.24` supports DSH `0.2.2-rc.1` through `0.2.2-rc.5` with Node.js `>=24.9.0` and DSH `0.2.3-alpha.2` with Node.js `^24.22.3 || >=26.13.1`. DSH `0.2.3-alpha.1` requires the [isolated host setup](scripts/alpha1-host/README.md) to correct its published startup dependencies before installing the plugin.
+Version `0.2.25` supports DSH `0.2.2-rc.1` through `0.2.2-rc.5` with Node.js `>=24.9.0` and DSH `0.2.3-alpha.2` with Node.js `^24.22.3 || >=26.13.1`. DSH `0.2.3-alpha.1` requires the [isolated host setup](scripts/alpha1-host/README.md) to correct its published startup dependencies before installing the plugin.
 
 Install the npm package in your DSH web profile:
 
 ```sh
-dsh plugin --profile web add dsh-gpt-adapter@0.2.24
+dsh plugin --profile web add dsh-gpt-adapter@0.2.25
 ```
 
 Restart DSH after installing or upgrading. Replace `web` with your profile name when using a different profile.
@@ -42,7 +42,7 @@ cd dsh-gpt-adapter
 pnpm install --frozen-lockfile
 mkdir -p artifacts
 pnpm pack --pack-destination artifacts
-dsh plugin --profile web add ./artifacts/dsh-gpt-adapter-0.2.24.tgz
+dsh plugin --profile web add ./artifacts/dsh-gpt-adapter-0.2.25.tgz
 ```
 
 ## Using GPT models
@@ -55,13 +55,13 @@ Fast requests the upstream priority tier. Upstream model metadata controls autom
 
 **Upgrading from v0.2.11:** Older sessions saved automatic and manual Ultrafast under the same identifier. To avoid sending the manual tier unintentionally, the plugin does not restore that identifier as a manual selection. If you previously selected Ultrafast manually, choose **Ultrafast** again after upgrading.
 
-Turning on **GPT auto-adaptation** or clicking **Sync now** asks for confirmation that refreshing models and reasoning levels may overwrite conflicting custom reasoning settings. After confirmation, effective reasoning levels are refreshed from upstream metadata, the capability catalog, or the GPT preset; background sync preserves custom settings. Only the plugin's reasoning overrides are replaced, and other settings are retained. Disabling adaptation restores native reasoning settings. Models no longer listed upstream are retained until you choose to remove them. You can also configure the sync interval, an optional capability catalog URL, and model capability overrides on that card. Explicit capability overrides take precedence over upstream metadata, external catalogs, and presets, except that an upstream Ultrafast denial is retained for automatic capability resolution. The separate manual-selection switch does not assert upstream support.
+Turning on **GPT auto-adaptation** or clicking **Sync now** asks for confirmation that refreshing models and reasoning levels may overwrite conflicting custom reasoning settings. After confirmation, the plugin saves the choice to follow automatic reasoning sources (`reasoningMode: "auto"`), not the resolved effort list. Later background refreshes continue to follow upstream metadata, the capability catalog, or the GPT preset without overwriting manual mappings or unrelated settings. Disabling adaptation restores native reasoning settings. Models no longer listed upstream are retained until you choose to remove them. You can also configure the sync interval, an optional capability catalog URL, and model capability overrides on that card. Explicit capability overrides take precedence over upstream metadata, external catalogs, and presets, except that an upstream Ultrafast denial is retained for automatic capability resolution. The separate manual-selection switch does not assert upstream support.
 
-The conversation picker offers `low`, `medium`, `high`, `xhigh`, `max`, and `ultra` for adapted GPT models with usable reasoning mappings. When a gateway accepts fewer levels, the picker shows the mapped level, for example `ultra → Xhigh`, and the request uses that supported value. Explicit model settings, upstream metadata, the capability catalog, and per-model `reasoningChoices` overrides determine the available mappings. Gateways without effort metadata keep the existing GPT preset and a fallback default of `medium`.
+The conversation picker consistently offers `low`, `medium`, `high`, `xhigh`, `max`, and `ultra` on adapted GPT routes, alongside any extra declared choices. A menu entry does not imply upstream support. Ordinary choices are sent unchanged unless explicitly mapped. The gateway decides what it accepts; its error is returned without substituting another level or retrying at a lower one.
 
-If the native catalog explicitly marks a model as non-reasoning, the undeclared preset is suppressed only when the route uses an explicit API-key reference and the matching native endpoint. Custom endpoints and routes whose authentication may redirect requests keep their existing fallback. Explicit reasoning mappings, support/default declarations, and saved overrides are not automatically removed; confirmed sync recomputes reasoning overrides from current automatic sources.
+The session keeps **Ultra** as `ultra`. Where an explicit `multi_agent_reasoning_effort` or manual mapping exists, the adapter sends that API value (for example `xhigh` on GPT‑6.2 Astra/Sol). Otherwise it forwards `ultra` unchanged, without guessing `max`, `medium`, or any other value. ID-only routes can use exact mappings in the [bundled Codex catalog revision](https://github.com/openai/codex/blob/ab95e048b26593ebcb497e748d6b799961cb39a1/codex-rs/models-manager/models.json). The SDK serializes incremental effort on compatible Responses models. Proactive delegation guidance requires a declared Ultra-capable mode, a current Ultra selection, and an available DSH delegation tool. It neither spawns agents nor changes permissions or speed.
 
-The most recent reasoning choice follows the conversation when switching to an adapted model that can use it. The browser remembers that choice through a reload, including when the current model has no reasoning controls. Models that explicitly disable reasoning keep their native behavior.
+Background sync supplements levels without replacing explicit native mappings. Only a confirmed switch to automatic reasoning changes which source owns them; refreshing the list does not rewrite native settings. Without an explicit selection the existing configured or model default applies. An upstream withdrawal stays in effect if later responses omit the default. Older cached `null` values that could be either omissions or withdrawals are treated as no upstream default until the gateway declares a new one. A model known not to reason still shows the full picker without inventing a default request effort. A conversation remembers its selection across page reloads and adapted model switches.
 
 ### Context windows
 

@@ -64,14 +64,14 @@ describe('GPT capability resolution', () => {
     },
   )
 
-  it('keeps Max and Ultra as separate native choices', () => {
+  it('keeps Max and Ultra as separate selections even if the same wire effort backs both', () => {
     const capabilities = resolveCapabilities({ id: 'gpt-6-astra' }, 'test', {
       reasoningChoices: [
         { id: 'max', label: 'Max', wireValue: 'max', source: 'upstream' },
         {
           id: 'ultra',
           label: 'Ultra',
-          wireValue: 'ultra',
+          wireValue: 'max',
           source: 'upstream',
         },
       ],
@@ -85,7 +85,7 @@ describe('GPT capability resolution', () => {
     const max = capabilityForSelection(capabilities, 'max', 'default')
     const ultra = capabilityForSelection(capabilities, 'ultra', 'default')
     expect(max.reasoning?.wireValue).toBe('max')
-    expect(ultra.reasoning?.wireValue).toBe('ultra')
+    expect(ultra.reasoning?.wireValue).toBe('max')
   })
 
   it('keeps service tier independent from reasoning', () => {
@@ -120,11 +120,15 @@ describe('GPT capability resolution', () => {
     expect(selected.serviceTier.id).toBe('ultrafast')
   })
 
-  it('rejects a level not advertised by the model', () => {
+  it('forwards an explicit saved value absent from the picker', () => {
     const capabilities = resolveCapabilities({ id: 'gpt-6.1-sol' }, 'test')
-    expect(() =>
-      capabilityForSelection(capabilities, 'minimal', 'default'),
-    ).toThrow(/unsupported reasoning level/)
+    expect(capabilities.reasoning.choices.map(({ id }) => id)).not.toContain(
+      'minimal',
+    )
+    expect(
+      capabilityForSelection(capabilities, 'minimal', 'default').reasoning
+        ?.wireValue,
+    ).toBe('minimal')
   })
 
   it('preserves existing capability fields for a partial override', () => {

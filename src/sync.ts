@@ -15,7 +15,8 @@ import type {
 } from './types.js'
 
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
-const TIER_METADATA_VERSION = 1
+// Refetch entries from before omitted and explicitly cleared defaults were distinct.
+const TIER_METADATA_VERSION = 4
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
 
@@ -65,12 +66,27 @@ function validCachedHints(value: unknown, allowEmptyTiers = false): boolean {
   const hints = record(value)
   if (!hints) return false
   if (
+    hints.multiAgentReasoningEffort != null &&
+    typeof hints.multiAgentReasoningEffort !== 'string'
+  )
+    return false
+  if (
+    hints.multiAgentVersion !== undefined &&
+    !['v1', 'v2', 'disabled'].includes(String(hints.multiAgentVersion))
+  )
+    return false
+  if (
     hints.supportsReasoning !== undefined &&
     typeof hints.supportsReasoning !== 'boolean'
   )
     return false
   if (
-    hints.defaultReasoningId !== undefined &&
+    hints.ultraSupported !== undefined &&
+    typeof hints.ultraSupported !== 'boolean'
+  )
+    return false
+  if (
+    hints.defaultReasoningId != null &&
     typeof hints.defaultReasoningId !== 'string'
   )
     return false
@@ -277,10 +293,25 @@ function parseCapabilityHints(
   ])
   const defaultReasoningValue = firstDefined(sources, [
     'reasoning_default_effort',
+    'default_reasoning_level',
     'reasoning_effort',
   ])
-  let reasoning = reasoningChoices(rawReasoning)
-  if (!reasoning && typeof defaultReasoningValue === 'string') {
+  const levels = firstDefined(sources, ['supported_reasoning_levels'])
+  const preferred = firstDefined(sources, ['multi_agent_reasoning_effort'])
+  const multiAgentVersion = firstDefined(sources, ['multi_agent_version'])
+  const codexChoices = Array.isArray(levels)
+    ? reasoningChoices(
+        levels.map((level) =>
+          typeof level === 'string' ? level : record(level)?.effort,
+        ),
+      )
+    : undefined
+  let reasoning = reasoningChoices(rawReasoning) ?? codexChoices
+  if (
+    !reasoning &&
+    typeof defaultReasoningValue === 'string' &&
+    defaultReasoningValue !== 'ultra'
+  ) {
     reasoning = reasoningChoices([defaultReasoningValue])
   }
   const disableValue = firstDefined(sources, ['reasoning_disable_effort'])
@@ -357,15 +388,31 @@ function parseCapabilityHints(
     'max_tokens',
   ])
   const hints: CapabilityHints = {
+    ...(typeof preferred === 'string' || preferred === null
+      ? { multiAgentReasoningEffort: preferred }
+      : {}),
+    ...(multiAgentVersion === 'v1' ||
+    multiAgentVersion === 'v2' ||
+    multiAgentVersion === 'disabled'
+      ? { multiAgentVersion }
+      : {}),
     ...(typeof supportsReasoning === 'boolean'
       ? { supportsReasoning }
       : reasoning
         ? { supportsReasoning: reasoning.length > 0 }
         : {}),
     ...(reasoning ? { reasoningChoices: reasoning } : {}),
+    ...(codexChoices
+      ? { ultraSupported: codexChoices.some(({ id }) => id === 'ultra') }
+      : reasoning?.some(({ id }) => id === 'ultra') ||
+          defaultReasoningValue === 'ultra'
+        ? { ultraSupported: true }
+        : {}),
     ...(typeof defaultReasoningValue === 'string'
       ? { defaultReasoningId: defaultReasoningValue }
-      : {}),
+      : defaultReasoningValue === null
+        ? { defaultReasoningId: null }
+        : {}),
     ...(hasTierSignal ? { serviceTiers: tiers } : {}),
     ...(defaultTier ? { defaultServiceTier: defaultTier } : {}),
     ...(validContextWindow(contextWindow) ? { contextWindow } : {}),
@@ -435,6 +482,53 @@ function dedupeModels(models: UpstreamModel[]): UpstreamModel[] {
   return [...byId.values()]
 }
 
+/** Multi-agent policy is current. An omitted default retains the last
+ * explicit value or withdrawal, unless a new list removes the value. An old
+ * cached null is indistinguishable from a withdrawal: only an explicit new
+ * default may replace it, not refresh, cache version, or catalog fallback. */
+function currentReasoningHints(
+  model: UpstreamModel,
+  latest: UpstreamModel,
+): UpstreamModel {
+  const hints = model.capabilities
+  const next = latest.capabilities
+  let defaultReasoning = next?.defaultReasoningId
+  if (defaultReasoning === undefined) {
+    const previous = hints?.defaultReasoningId
+    if (
+      previous === null ||
+      !next?.reasoningChoices ||
+      next.reasoningChoices.some(({ id }) => id === previous)
+    )
+      defaultReasoning = previous
+    else if (previous !== undefined)
+      // Removing a previously declared default is a withdrawal, not a gap
+      // for catalog/preset defaults to fill during snapshot reconstruction.
+      defaultReasoning = null
+  }
+  if (
+    hints?.multiAgentVersion === next?.multiAgentVersion &&
+    hints?.multiAgentReasoningEffort === next?.multiAgentReasoningEffort &&
+    hints?.ultraSupported === next?.ultraSupported &&
+    hints?.defaultReasoningId === defaultReasoning
+  )
+    return model
+  const remaining: CapabilityHints = { ...hints }
+  if (next?.multiAgentVersion === undefined) delete remaining.multiAgentVersion
+  else remaining.multiAgentVersion = next.multiAgentVersion
+  if (next?.multiAgentReasoningEffort === undefined)
+    delete remaining.multiAgentReasoningEffort
+  else remaining.multiAgentReasoningEffort = next.multiAgentReasoningEffort
+  if (next?.ultraSupported === undefined) delete remaining.ultraSupported
+  else remaining.ultraSupported = next.ultraSupported
+  if (defaultReasoning === undefined) delete remaining.defaultReasoningId
+  else remaining.defaultReasoningId = defaultReasoning
+  const { capabilities: _, ...rest } = model
+  return Object.keys(remaining).length
+    ? { ...rest, capabilities: remaining }
+    : rest
+}
+
 function mergeModels(
   fresh: UpstreamModel[],
   previous: SyncSnapshot | undefined,
@@ -475,7 +569,7 @@ function mergeModels(
       if (hints.defaultServiceTier === 'ultrafast')
         delete hints.defaultServiceTier
     }
-    return merged
+    return currentReasoningHints(merged, model)
   })
   if (!previous) return current.filter(includeModel ?? isGptModel)
   const currentIds = new Set(current.map((model) => model.id))
@@ -659,12 +753,18 @@ export function restoreSnapshot(
       ? cached.catalog
       : undefined)
   const effectiveConfig = { ...config, ...(catalog ? { catalog } : {}) }
-  // Raw metadata can contain models excluded by the previous filter. Preserve
-  // the cached view's metadata and stale flags when rebuilding the current view.
+  // Preserve the cached view's stale flags and supplemental metadata. For
+  // current multi-agent policy use the last actual listing, if available.
+  const raw = new Map(cached.upstreamModels?.map((model) => [model.id, model]))
   const models = dedupeModels([
     ...(cached.upstreamModels ?? []),
     ...cached.models,
-  ]).filter(config.includeModel ?? isGptModel)
+  ])
+    .filter(config.includeModel ?? isGptModel)
+    .map((model) => {
+      const latest = raw.get(model.id)
+      return latest ? currentReasoningHints(model, latest) : model
+    })
   if (models.some((model) => model.capabilities?.serviceTiers?.length === 0))
     return undefined
   const next = buildSnapshot(
@@ -677,8 +777,7 @@ export function restoreSnapshot(
   next.source = 'cache'
   next.configKey = syncConfigKey(config)
   next.fetchedAt = cached.fetchedAt
-  // Older parsers dropped structured service tiers. Re-fetch once rather
-  // than reusing an ETag whose cached payload lost that information.
+  // Do not reuse an ETag for metadata interpreted by an older parser.
   if (cached.tierMetadataVersion === TIER_METADATA_VERSION) {
     next.tierMetadataVersion = TIER_METADATA_VERSION
     if (cached.etag !== undefined) next.etag = cached.etag
@@ -789,6 +888,27 @@ export async function fetchCapabilityCatalog(
   }
   const value: unknown = JSON.parse(await readBounded(response))
   const root = record(value)
+  // The official Codex catalog uses {models:[{slug, ...}]}, not the adapter's
+  // versioned dictionary. Consume capability facts only, never catalog prompts.
+  if (
+    Array.isArray(root?.models) &&
+    root.models.length &&
+    root.models.every(
+      (item: unknown) =>
+        typeof record(item)?.slug === 'string' && record(item)!.slug,
+    )
+  ) {
+    const models = Object.fromEntries(
+      root.models.map((row: Record<string, unknown>) => [
+        row.slug as string,
+        parseCapabilityHints(sourcesFor(row), row.slug as string) ?? {},
+      ]),
+    )
+    return {
+      version: `codex:${createHash('sha256').update(stableJson(models)).digest('hex')}`,
+      models,
+    }
+  }
   const models = record(root?.models)
   if (typeof root?.version !== 'string' || !root.version || !models)
     throw new Error('invalid capability catalog: expected version and models')

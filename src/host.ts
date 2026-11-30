@@ -6,7 +6,8 @@ import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-hmr'
 import type { SessionId } from '@deepseek-ai/dsh-client-connection/client'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
-import { createRequestBridge } from './bridge.js'
+import { encodeReasoning } from './bridge.js'
+import { activeReasoning, supportsProactiveUltra } from './codex-ultra.js'
 import { ModelSynchronizer } from './runtime.js'
 import { restoreSnapshot, syncCacheKey, syncConfigKey } from './sync.js'
 import { JsonStorage } from './storage.js'
@@ -29,11 +30,13 @@ import {
   registeredNativeModel,
 } from './native-adapter.js'
 import {
-  activeReasoning,
+  followsAutomaticReasoning,
   isGptModel,
   GPT_REASONING_LEVELS,
-  reasoningAliases,
+  reasoningForSelection,
   resolveCapabilities,
+  type NativeReasoningPolicy,
+  serviceTierForSelection,
 } from './capabilities.js'
 import {
   installSettingsOverlay,
@@ -88,14 +91,27 @@ function parseModelOverrides(text: string): Record<string, ModelOverride> {
       invalid('displayName')
     if (
       'defaultReasoningId' in entry &&
+      entry.defaultReasoningId !== null &&
       typeof entry.defaultReasoningId !== 'string'
     )
       invalid('defaultReasoningId')
+    if ('reasoningMode' in entry && entry.reasoningMode !== 'auto')
+      invalid('reasoningMode')
     if (
       'supportsReasoning' in entry &&
       typeof entry.supportsReasoning !== 'boolean'
     )
       invalid('supportsReasoning')
+    if (
+      entry.multiAgentReasoningEffort != null &&
+      !nonempty(entry.multiAgentReasoningEffort)
+    )
+      invalid('multiAgentReasoningEffort')
+    if (
+      'multiAgentVersion' in entry &&
+      !['v1', 'v2', 'disabled'].includes(entry.multiAgentVersion)
+    )
+      invalid('multiAgentVersion')
     if ('contextWindow' in entry && !validContextWindow(entry.contextWindow))
       throw new Error('上下文窗口必须是正的安全整数')
     if (
@@ -371,14 +387,45 @@ type BaseModelInfo = {
   [key: string]: unknown
 }
 type NativeRequest = { reasoningEffort?: string; sessionId?: string }
+export type NativeReasoning =
+  | { kind: 'native'; id?: string }
+  | { kind: 'mapped'; effort: string | null; ultra: boolean }
+
+function nativeReasoningDeclaration(
+  value: unknown,
+): NativeReasoningPolicy['configured'] {
+  if (value === false) return false
+  if (value === null || typeof value !== 'object' || Array.isArray(value))
+    return undefined
+  const choices = Object.entries(value).flatMap(([id, wireValue]) =>
+    (typeof wireValue === 'string' && wireValue.length > 0) ||
+    (id === 'off' && wireValue === null)
+      ? [
+          {
+            id,
+            label: id.charAt(0).toUpperCase() + id.slice(1),
+            wireValue: wireValue as string | null,
+            source: 'user' as const,
+          },
+        ]
+      : [],
+  )
+  return choices.length ? choices : undefined
+}
+
 export type NativeExtension = {
   model: BaseModelInfo
   preserveReasoning?: boolean
-  nativeReasoningId?(selected: string): string
   tierOnly?: boolean
-  prepare(options: NativeRequest): {
+  omitLegacyUltraReplay?: boolean
+  resolveReasoning(options: NativeRequest): NativeReasoning
+  prepare(
+    options: NativeRequest,
+    resolved?: NativeReasoning,
+  ): {
     payload: Record<string, unknown>
     manualUltrafast?: boolean
+    proactiveUltra?: boolean
     observe(event: unknown): void
   }
 }
@@ -662,15 +709,15 @@ export class GptModels extends Service {
     profile: { api?: string; baseURL?: string; apiKeyEnv?: string },
     read: SettingsRead,
     override?: ModelOverride,
-    hasNativeReasoning = false,
-    includeReasoningAliases = false,
+    nativeReasoning?: NativeReasoningPolicy,
+    includeFullReasoningMenu = false,
   ): ModelCapabilities {
     const result = resolveCapabilities(
       model,
       revision,
       override,
-      hasNativeReasoning,
-      includeReasoningAliases,
+      nativeReasoning,
+      includeFullReasoningMenu,
     )
     if (
       !result.reasoning.fallback ||
@@ -706,7 +753,16 @@ export class GptModels extends Service {
     } catch {
       return result
     }
-    return { ...result, reasoning: { status: 'unsupported', choices: [] } }
+    return resolveCapabilities(
+      {
+        ...model,
+        capabilities: { ...model.capabilities, supportsReasoning: false },
+      },
+      revision,
+      override,
+      nativeReasoning,
+      includeFullReasoningMenu,
+    )
   }
 
   private upstreamModel(read: SettingsRead, provider: string, modelId: string) {
@@ -1332,11 +1388,19 @@ export class GptModels extends Service {
       )
       if (reasoning.status === 'unknown') continue
       const override = (overrides[model.id] ??= {})
-      override.supportsReasoning = reasoning.status === 'known'
-      override.reasoningChoices = reasoning.choices
+      // Store the source decision, not this refresh's computed menu. Otherwise
+      // an automatic Ultra mapping becomes indistinguishable from a manual one.
+      if (
+        override.reasoningMode === 'auto' &&
+        override.supportsReasoning === undefined &&
+        override.reasoningChoices === undefined &&
+        override.defaultReasoningId === undefined
+      )
+        continue
+      override.reasoningMode = 'auto'
+      delete override.supportsReasoning
+      delete override.reasoningChoices
       delete override.defaultReasoningId
-      if (reasoning.defaultId !== undefined)
-        override.defaultReasoningId = reasoning.defaultId
       changed = true
     }
     if (!changed) return
@@ -1715,7 +1779,8 @@ export class GptModels extends Service {
     },
     read?: SettingsRead,
     nativeProtocol?: string | null,
-    includeReasoningAliases = false,
+    includeFullReasoningMenu = false,
+    nativeFallback?: NativeReasoningPolicy['fallback'],
   ): ModelCapabilities | undefined {
     if (this.adapterState(provider) !== 'ready' || !isGptModel({ id: modelId }))
       return undefined
@@ -1729,12 +1794,14 @@ export class GptModels extends Service {
         : nativeProtocol
     if (protocol !== 'openai-responses' && protocol !== 'openai-completions')
       return undefined
-    const overrides = this.modelOverrides(read, provider, profile)
+    const stored = this.modelOverrides(read, provider, profile)[modelId]
     const override = {
-      ...(GPT_REASONING_LEVELS.some((level) => level === profile.reasoning)
-        ? { defaultReasoningId: profile.reasoning! }
+      ...(!followsAutomaticReasoning(stored) &&
+      typeof profile.reasoning === 'string' &&
+      profile.reasoning.length > 0
+        ? { defaultReasoningId: profile.reasoning }
         : {}),
-      ...overrides[modelId],
+      ...stored,
     }
     const snapshot = read.snapshots.get(provider)
     const raw = this.upstreamModel(read, provider, modelId)
@@ -1742,6 +1809,7 @@ export class GptModels extends Service {
     const nativeModel = profile.models?.length
       ? this.modelIndex(read, profile).get(modelId)
       : profile.modelOverrides?.[modelId]
+    const configured = nativeReasoningDeclaration(nativeModel?.reasoningEfforts)
     // Cached capabilities already contain old local overrides. Rebuild from
     // raw metadata so removing an override takes effect without a network refresh.
     const result = this.resolveRouteCapabilities(
@@ -1765,8 +1833,11 @@ export class GptModels extends Service {
       profile,
       read,
       override,
-      nativeModel?.reasoningEfforts !== undefined,
-      includeReasoningAliases,
+      {
+        ...(configured === undefined ? {} : { configured }),
+        ...(nativeFallback === undefined ? {} : { fallback: nativeFallback }),
+      },
+      includeFullReasoningMenu,
     )
     return {
       ...result,
@@ -1803,7 +1874,13 @@ export class GptModels extends Service {
         : nativeProtocol
     if (protocol !== 'openai-responses' && protocol !== 'openai-completions')
       return undefined
-    const current = this.capability(
+    const nativeThinking = nativeModelOf(
+      nativeSnapshot,
+      provider,
+      modelId,
+    )?.thinkingLevelMap
+    const native = base.reasoning
+    const capabilities = this.capability(
       provider,
       modelId,
       base.name,
@@ -1811,31 +1888,48 @@ export class GptModels extends Service {
       read,
       protocol,
       true,
+      native?.efforts.length
+        ? {
+            choices: native.efforts.map(({ id, name }) => ({
+              id,
+              label: name,
+              wireValue:
+                nativeThinking?.[id] === undefined ? id : nativeThinking[id],
+              source: 'catalog' as const,
+            })),
+            ...(native.defaultEffort === undefined
+              ? {}
+              : { defaultId: native.defaultEffort }),
+          }
+        : undefined,
     )
     const manualEnabled =
       protocol === 'openai-responses' &&
       this.adapterState(provider) === 'ready' &&
       this.manualUltrafastConfigured(provider, read)
-    if (!current && !manualEnabled) return undefined
+    if (!capabilities && !manualEnabled) return undefined
     // Outside GPT adaptation, the manual switch only forwards a selected tier.
-    const tierOnly = !current
-    const nativeChoices = base.reasoning?.efforts ?? []
-    const preserveReasoning =
-      tierOnly ||
-      current.reasoning.status === 'unknown' ||
-      (current.reasoning.fallback === true && nativeChoices.length > 0)
-    const capabilities = current && structuredClone(current)
-    const nativeThinking =
-      preserveReasoning && capabilities
-        ? nativeModelOf(nativeSnapshot, provider, modelId)?.thinkingLevelMap
-        : undefined
-    const nativeAliases =
-      capabilities && preserveReasoning
-        ? reasoningAliases(
-            nativeChoices.map(({ id, name }) => ({ id, label: name })),
-            ({ id }) => activeReasoning(id, nativeThinking?.[id]),
-          )
-        : []
+    const tierOnly = !capabilities
+    const effectiveDefault = capabilities?.reasoning.defaultId
+    const resolveReasoning = (options: NativeRequest): NativeReasoning => {
+      const id = options.reasoningEffort
+      const selection = id ?? effectiveDefault
+      // Native Off can be an API switch instead of an effort field. Keep
+      // that explicit convention, but do not run other choices through the
+      // SDK's native effort allow-list or closest-level clamp.
+      if (
+        !capabilities ||
+        (selection === undefined && capabilities.reasoning.nativeOmission) ||
+        (selection === 'off' && capabilities.reasoning.nativeOff)
+      )
+        return id === undefined ? { kind: 'native' } : { kind: 'native', id }
+      const selected = reasoningForSelection(capabilities, selection)
+      return {
+        kind: 'mapped',
+        effort: selected?.wireValue ?? null,
+        ultra: selected?.id === 'ultra',
+      }
+    }
     const speeds = this.speeds
     const manualEpoch = this.manualSpeedEpochs.get(provider)
     const model = capabilities
@@ -1858,35 +1952,25 @@ export class GptModels extends Service {
               : capabilities.displayName,
         }
       : base
-    if (!preserveReasoning) delete model.reasoning
-    if (nativeAliases.length && base.reasoning)
-      model.reasoning = {
-        ...base.reasoning,
-        efforts: nativeAliases.map(({ id, label }) => ({ id, name: label })),
-      }
-    if (!preserveReasoning && capabilities?.reasoning.choices.length)
+    if (capabilities)
       model.reasoning = {
         efforts: capabilities.reasoning.choices.map((choice) => ({
           id: choice.id,
           name: choice.label,
         })),
-        ...(capabilities.reasoning.defaultId
-          ? { defaultEffort: capabilities.reasoning.defaultId }
-          : {}),
+        ...(effectiveDefault ? { defaultEffort: effectiveDefault } : {}),
       }
-    const bridge =
-      capabilities &&
-      createRequestBridge({
-        currentSnapshot: () => undefined,
-        resolveCapabilities: () => capabilities,
-      })
+    const ultraWire = capabilities?.reasoning.choices.find(
+      ({ id }) => id === 'ultra',
+    )?.wireValue
     return {
       model,
-      preserveReasoning,
-      nativeReasoningId: (selected) =>
-        nativeAliases.find(({ id }) => id === selected)?.target.id ?? selected,
+      preserveReasoning: !!capabilities?.reasoning.nativeConfigured,
+      resolveReasoning,
       tierOnly,
-      prepare: (options) => {
+      omitLegacyUltraReplay:
+        typeof ultraWire === 'string' && ultraWire !== 'ultra',
+      prepare: (options, resolved = resolveReasoning(options)) => {
         const key = JSON.stringify([options.sessionId ?? '', provider, modelId])
         const saved = speeds.get(key)
         // Plain 'ultrafast' records are ambiguous: use them only as an
@@ -1897,25 +1981,31 @@ export class GptModels extends Service {
           manualEnabled &&
           manualPermissionCurrent &&
           saved === MANUAL_ULTRAFAST.id
-        if (!bridge && !manualUltrafast) {
+        if (!capabilities && !manualUltrafast) {
           if (manualPermissionCurrent) this.results.delete(key)
           return { payload: {}, observe() {} }
         }
-        const payload: Record<string, unknown> = bridge
-          ? bridge.prepare({
-              modelId,
-              protocol,
-              ...(preserveReasoning
-                ? { reasoningId: null }
-                : options.reasoningEffort
-                  ? { reasoningId: options.reasoningEffort }
-                  : {}),
-              serviceTier: effectiveSpeed(
-                capabilities,
-                saved === 'manual-ultrafast' ? undefined : saved,
+        const payload: Record<string, unknown> = capabilities
+          ? {
+              model: modelId,
+              ...encodeReasoning(
+                protocol,
+                resolved.kind === 'mapped' ? resolved.effort : undefined,
               ),
-            })
+              service_tier: serviceTierForSelection(
+                capabilities,
+                effectiveSpeed(
+                  capabilities,
+                  saved === 'manual-ultrafast' ? undefined : saved,
+                ),
+              ).wireValue,
+            }
           : {}
+        const proactiveUltra =
+          resolved.kind === 'mapped' &&
+          resolved.ultra &&
+          activeReasoning('ultra', resolved.effort) &&
+          supportsProactiveUltra(modelId, capabilities)
         if (manualUltrafast) payload.service_tier = MANUAL_ULTRAFAST.wireValue
         const tier: { requested: string; actual?: string } = {
           requested: String(payload.service_tier ?? 'default'),
@@ -1930,6 +2020,7 @@ export class GptModels extends Service {
         return {
           payload,
           manualUltrafast,
+          proactiveUltra,
           observe: (event: unknown) => {
             const response =
               (

@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import * as native from '@deepseek-ai/dsh-llm-pi-ai'
-import type { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import {
+  LlmRuntime,
+  ReasoningEffortId,
+  type LlmAdapter,
+  type GenerateOptions,
+} from '@deepseek-ai/dsh-llm'
 import { getBuiltinModels } from '@earendil-works/pi-ai/providers/all'
 import { credentialKey, credentialRef } from '@deepseek-ai/dsh-credentials'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -30,6 +35,7 @@ async function fixture(
   },
   savedSpeeds?: Record<string, string>,
   sharedHome?: string,
+  useRuntime = false,
 ) {
   const directory =
     sharedHome ?? (await mkdtemp(join(tmpdir(), 'dsh-context-test-')))
@@ -190,24 +196,30 @@ async function fixture(
       { adapter: mountedAdapter },
     ]),
   )
-  ctx.provide('llm', {
-    adapters,
-    listConfigurableProviders: () => [
-      {
-        provider: 'openai',
-        defaultBaseURL: getBuiltinModels('openai')[0]!.baseUrl,
+  const runtime = useRuntime ? new LlmRuntime(ctx) : undefined
+  if (runtime) {
+    const registered = vi.spyOn(runtime, 'registerAdapter')
+    native.apply(ctx, native.Config(effective()))
+    adapter = registered.mock.calls[0]![1]
+  } else
+    ctx.provide('llm', {
+      adapters,
+      listConfigurableProviders: () => [
+        {
+          provider: 'openai',
+          defaultBaseURL: getBuiltinModels('openai')[0]!.baseUrl,
+        },
+      ],
+      registerAdapter: (providers: string[], value: LlmAdapter) => {
+        adapter = value
+        for (const provider of providers)
+          adapters.set(provider, { adapter: value })
+        return Object.assign(() => {}, { replace() {} })
       },
-    ],
-    registerAdapter: (providers: string[], value: LlmAdapter) => {
-      adapter = value
-      for (const provider of providers)
-        adapters.set(provider, { adapter: value })
-      return Object.assign(() => {}, { replace() {} })
-    },
-    registerConfigurableProviders: () =>
-      Object.assign(() => {}, { replace() {} }),
-    registerModelDiscovery: () => () => {},
-  })
+      registerConfigurableProviders: () =>
+        Object.assign(() => {}, { replace() {} }),
+      registerModelDiscovery: () => () => {},
+    })
   let models: any[] = [{ id: 'gpt-5.4', context_window: 800000 }]
   let failed = !!cached
   if (cached) {
@@ -233,6 +245,7 @@ async function fixture(
   }
   const requests: any[] = []
   const requestURLs: string[] = []
+  let declineEffort: string | undefined
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
@@ -240,8 +253,22 @@ async function fixture(
         if (failed) throw new Error('offline')
         return new Response(JSON.stringify({ data: models }))
       }
-      requests.push(JSON.parse(String(init!.body)))
+      const body = JSON.parse(String(init!.body))
+      requests.push(body)
       requestURLs.push(String(url))
+      if (
+        declineEffort &&
+        (body.reasoning?.effort ?? body.reasoning_effort) === declineEffort
+      )
+        return Response.json(
+          {
+            error: {
+              code: 'invalid_value',
+              message: `fixture gateway rejected ${declineEffort}`,
+            },
+          },
+          { status: 400 },
+        )
       const message = {
         id: 'msg_1',
         type: 'message',
@@ -320,6 +347,10 @@ async function fixture(
     service,
     requests,
     requestURLs,
+    runtime,
+    declineEffort: (id?: string) => {
+      declineEffort = id
+    },
     revisions,
     reads: () => descriptionReads,
     resetReads: () => {
@@ -440,7 +471,7 @@ describe('context settings and live model integration', () => {
   })
 
   it.each(['openai-responses', 'openai-completions'])(
-    'refreshes custom reasoning only on confirmed sync and sends ultra unchanged (%s)',
+    'refreshes custom reasoning only on confirmed sync and resolves an ID-only Ultra (%s)',
     async (protocol) => {
       const f = await fixture(protocol)
       const models = structuredClone(f.raw().providers.fixture.models)
@@ -482,7 +513,7 @@ describe('context settings and live model integration', () => {
       expect(
         call.model.reasoning?.efforts.find((effort) => effort.id === 'ultra')
           ?.name,
-      ).not.toContain('→')
+      ).toBe('ultra')
       for await (const _ of call.stream({
         provider: 'fixture',
         model: 'gpt-5.4',
@@ -527,15 +558,380 @@ describe('context settings and live model integration', () => {
     await f.service.refresh('fixture', true)
     expect(f.raw()).toEqual(before)
     const overrides = JSON.parse(f.options().routes.openai.overridesJSON)
-    expect(overrides['gpt-5.4'].reasoningChoices).toContainEqual(
-      expect.objectContaining({ id: 'ultra', wireValue: 'ultra' }),
-    )
+    expect(overrides['gpt-5.4']).toEqual({ reasoningMode: 'auto' })
     expect(
       f.settings.describe()[0]!.value.providers.fixture.models[0],
     ).toMatchObject({
       maxTokens: 2048,
       reasoningEfforts: { ultra: 'ultra' },
     })
+  })
+
+  it.each(['openai-responses', 'openai-completions'])(
+    'uses fresh advertised efforts after a confirmed sync (%s)',
+    async (protocol) => {
+      const f = await fixture(protocol)
+      const model = 'gpt-5.4'
+      f.models([
+        {
+          id: model,
+          supported_reasoning_levels: ['low', 'high', 'max', 'ultra'],
+          multi_agent_reasoning_effort: 'high',
+          default_reasoning_level: 'ultra',
+        },
+      ])
+      await f.service.refresh('fixture', true)
+      // Join the replacement runner started by the confirmed settings write.
+      await f.service.refresh('fixture')
+      const read = () => f.native().prepareCall('fixture', model)
+      const send = async () => {
+        const call = await read()
+        for await (const _ of call.stream({
+          provider: 'fixture',
+          model,
+          reasoningEffort: 'ultra',
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        } as any)) {
+        }
+        const body = f.requests.at(-1)
+        return body.reasoning?.effort ?? body.reasoning_effort
+      }
+      expect(await send()).toBe('high')
+      f.models([
+        {
+          id: model,
+          supported_reasoning_levels: ['low', 'max', 'ultra'],
+          multi_agent_reasoning_effort: 'max',
+          default_reasoning_level: 'ultra',
+        },
+      ])
+      await f.service.refresh('fixture')
+      expect(await send()).toBe('max')
+      expect((await read()).model.reasoning?.defaultEffort).toBe('ultra')
+    },
+  )
+
+  it.each(['openai-responses', 'openai-completions'])(
+    'shows the full GPT picker and keeps the upstream error without substituting a level (%s)',
+    async (protocol) => {
+      const f = await fixture(protocol)
+      const model = 'gpt-5.4'
+      for (const metadata of [
+        { reasoning_efforts: ['low', 'high'] },
+        { supports_reasoning: false },
+      ]) {
+        f.models([{ id: model, ...metadata }])
+        await f.service.refresh('fixture')
+        const call = await f.native().prepareCall('fixture', model)
+        expect(call.model.reasoning?.efforts.map(({ id }) => id)).toEqual([
+          'low',
+          'medium',
+          'high',
+          'xhigh',
+          'max',
+          'ultra',
+        ])
+        for (const selected of ['xhigh', 'ultra']) {
+          f.declineEffort(selected)
+          const before = f.requests.length
+          const chunks = []
+          for await (const chunk of call.stream({
+            provider: 'fixture',
+            model,
+            reasoningEffort: selected,
+            messages: [
+              { role: 'user', content: [{ type: 'text', text: 'Hi' }] },
+            ],
+          } as any))
+            chunks.push(chunk)
+          expect(f.requests).toHaveLength(before + 1)
+          const body = f.requests.at(-1)
+          expect(body.reasoning?.effort ?? body.reasoning_effort).toBe(selected)
+          expect(JSON.stringify(chunks)).toContain(
+            `fixture gateway rejected ${selected}`,
+          )
+        }
+      }
+    },
+  )
+
+  it.each(['openai-responses', 'openai-completions'])(
+    'sends no default after the upstream list removes it despite a catalog default (%s)',
+    async (protocol) => {
+      const f = await fixture(
+        protocol,
+        false,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        true,
+      )
+      const model = 'gpt-5.4'
+      const request = vi.mocked(fetch).getMockImplementation()!
+      vi.mocked(fetch).mockImplementation((url, init) =>
+        String(url) === 'https://catalog.invalid/default.json'
+          ? Promise.resolve(
+              Response.json({
+                version: 'fixture',
+                models: {
+                  [model]: { reasoning_default_effort: 'low' },
+                },
+              }),
+            )
+          : request(url, init),
+      )
+      f.models([
+        {
+          id: model,
+          supported_reasoning_levels: ['low', 'high'],
+          default_reasoning_level: 'high',
+        },
+      ])
+      await f.service.updateOptions(
+        'fixture',
+        1800000,
+        'https://catalog.invalid/default.json',
+        '{}',
+      )
+      await f.service.refresh('fixture')
+      const runtime = f.runtime!
+      const send = async (explicit?: string) => {
+        const call = await runtime.prepareCall({
+          provider: 'fixture',
+          model,
+          ...(explicit === undefined
+            ? {}
+            : { reasoningEffort: ReasoningEffortId(explicit) }),
+        })
+        const before = f.requests.length
+        for await (const _ of call.stream({
+          ...call.config,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        })) {
+        }
+        expect(f.requests).toHaveLength(before + 1)
+        return f.requests.at(-1)
+      }
+      const first = await send()
+      expect(first.reasoning?.effort ?? first.reasoning_effort).toBe('high')
+      f.models([{ id: model, supported_reasoning_levels: ['low'] }])
+      await f.service.refresh('fixture')
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const body = await send()
+        expect(body).not.toHaveProperty('reasoning')
+        expect(body).not.toHaveProperty('reasoning_effort')
+        expect(
+          (
+            await runtime.resolveModelInfo('fixture', model)
+          ).reasoning?.efforts.map(({ id }) => id),
+        ).toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+        await f.service.refresh('fixture')
+      }
+      const explicit = await send('low')
+      expect(explicit.reasoning?.effort ?? explicit.reasoning_effort).toBe(
+        'low',
+      )
+      f.models([
+        {
+          id: model,
+          supported_reasoning_levels: ['low'],
+          default_reasoning_level: 'low',
+        },
+      ])
+      await f.service.refresh('fixture')
+      const resumed = await send()
+      expect(resumed.reasoning?.effort ?? resumed.reasoning_effort).toBe('low')
+    },
+  )
+
+  it('keeps ordinary reasoning enabled when the native off value shares its spelling', async () => {
+    const f = await fixture('openai-completions')
+    await f.settings.write('llm-pi-ai', (current) => {
+      Object.assign(current.providers.fixture.models[0], {
+        reasoningEfforts: { off: 'high', medium: 'high' },
+        compat: { thinkingFormat: 'deepseek', supportsReasoningEffort: true },
+      })
+      return current
+    })
+    const call = await f.native().prepareCall('fixture', 'gpt-5.4')
+    for await (const _ of call.stream({
+      provider: 'fixture',
+      model: 'gpt-5.4',
+      reasoningEffort: 'high',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    } as any)) {
+    }
+    expect(f.requests.at(-1)).toMatchObject({
+      reasoning_effort: 'high',
+      thinking: { type: 'enabled' },
+    })
+  })
+
+  it.each(['openai-responses', 'openai-completions'])(
+    'forwards a saved non-menu effort through the real DSH runtime (%s)',
+    async (protocol) => {
+      const f = await fixture(
+        protocol,
+        false,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        true,
+      )
+      const runtime = f.runtime!
+      const model = 'gpt-5.4'
+      const selection = {
+        provider: 'fixture',
+        model,
+        reasoningEffort: ReasoningEffortId('minimal'),
+      }
+      expect(
+        (
+          await runtime.resolveModelInfo('fixture', model)
+        ).reasoning?.efforts.map(({ id }) => id),
+      ).toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+      expect((await runtime.resolveCallConfig(selection)).reasoningEffort).toBe(
+        'minimal',
+      )
+      const request: GenerateOptions = {
+        ...selection,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      }
+      const prepared = await runtime.prepareCall(selection)
+      expect(prepared.config.reasoningEffort).toBe('minimal')
+      expect(prepared.config.maxTokens).toBe(2048)
+      f.declineEffort('minimal')
+      for (const stream of [prepared.stream, runtime.stream.bind(runtime)]) {
+        const before = f.requests.length
+        const chunks = []
+        for await (const chunk of stream({ ...request, ...prepared.config }))
+          chunks.push(chunk)
+        expect(f.requests).toHaveLength(before + 1)
+        const body = f.requests.at(-1)
+        expect(body.reasoning?.effort ?? body.reasoning_effort).toBe('minimal')
+        expect(JSON.stringify(chunks)).toContain(
+          'fixture gateway rejected minimal',
+        )
+      }
+      expect(
+        (
+          await runtime.resolveModelInfo('fixture', model)
+        ).reasoning?.efforts.map(({ id }) => id),
+      ).not.toContain('minimal')
+      await f.service.configure('fixture', false)
+      await expect(
+        runtime.prepareCall({
+          ...selection,
+          reasoningEffort: ReasoningEffortId('ultra'),
+        }),
+      ).rejects.toMatchObject({ code: 'UNSUPPORTED_REASONING_EFFORT' })
+      expect(f.requests).toHaveLength(2)
+    },
+  )
+
+  it('leaves acceptance of explicit non-menu efforts to the gateway too', async () => {
+    const f = await fixture()
+    const call = await f.native().prepareCall('fixture', 'gpt-5.4')
+    f.declineEffort('custom-effort')
+    const chunks = []
+    for await (const chunk of call.stream({
+      provider: 'fixture',
+      model: 'gpt-5.4',
+      reasoningEffort: 'custom-effort',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    } as any))
+      chunks.push(chunk)
+    expect(f.requests).toHaveLength(1)
+    expect(f.requests[0].reasoning.effort).toBe('custom-effort')
+    expect(JSON.stringify(chunks)).toContain(
+      'fixture gateway rejected custom-effort',
+    )
+  })
+
+  it('keeps the resolved effort in Responses session updates without remapping it', async ({
+    skip,
+  }) => {
+    const model = 'gpt-6.2-astra'
+    const sdk = getBuiltinModels('openai').find(({ id }) => id === model)
+    if (
+      !(sdk?.compat as { supportsMidConvoEffort?: boolean } | undefined)
+        ?.supportsMidConvoEffort
+    ) {
+      skip('this SDK does not serialize incremental effort updates for Astra')
+      return
+    }
+    const f = await fixture('openai-responses', true)
+    await f.settings.write('llm-pi-ai', (current) => {
+      current.providers.openai.modelOverrides[model] = {
+        reasoningEfforts: { high: 'xhigh', xhigh: 'max' },
+      }
+      return current
+    })
+    f.models([{ id: model }])
+    await f.service.refresh('openai')
+    const call = await f.native().prepareCall('openai', model)
+    const previous = (effort: string, text: string) => ({
+      role: 'assistant',
+      source: {
+        provider: 'openai',
+        model,
+        replayState: {
+          response: {
+            kind: 'pi-ai',
+            version: 2,
+            api: 'openai-responses',
+            provider: 'openai',
+            model,
+            providerThinkingLevel: effort,
+            stopReason: 'stop',
+          },
+          blocks: [{ type: 'text' }],
+        },
+      },
+      content: [{ type: 'text', text }],
+    })
+    const legacy = previous('ultra', 'Keep this historical reply')
+    const messages = [
+      previous('low', 'An earlier reply'),
+      legacy,
+      {
+        role: 'user',
+        content: [{ type: 'text', text: 'hi' }],
+      },
+    ]
+    for (const reasoningEffort of ['ultra', 'high']) {
+      for await (const _ of call.stream({
+        provider: 'openai',
+        model,
+        reasoningEffort,
+        messages,
+        tools: [
+          {
+            name: 'subagent',
+            description: 'fixture only',
+            parameters: { type: 'object' },
+          },
+        ],
+      } as any)) {
+      }
+      const body = f.requests.at(-1)
+      expect(body.reasoning).toMatchObject({ effort: 'medium' })
+      expect(
+        body.input.filter((item: any) => item.type === 'configuration_update'),
+      ).toEqual([
+        { type: 'configuration_update', reasoning: { effort: 'low' } },
+        { type: 'configuration_update', reasoning: { effort: 'xhigh' } },
+      ])
+      expect(JSON.stringify(body.input)).toContain('Keep this historical reply')
+      expect(JSON.stringify(body.input).includes('proactively delegate')).toBe(
+        reasoningEffort === 'ultra',
+      )
+    }
+    expect(legacy.source.replayState.response.providerThinkingLevel).toBe(
+      'ultra',
+    )
   })
 
   it('replaces manual reasoning with declared upstream levels while preserving other overrides', async () => {
@@ -569,26 +965,20 @@ describe('context settings and live model integration', () => {
     ])
     await f.service.refresh('fixture', true)
     const saved = JSON.parse(f.options().routes.fixture.overridesJSON)
-    expect(saved['gpt-5.4']).toMatchObject({
+    expect(saved['gpt-5.4']).toEqual({
       contextWindow: 950000,
       displayName: 'My model',
-      defaultReasoningId: 'xhigh',
+      reasoningMode: 'auto',
     })
     expect(
-      saved['gpt-5.4'].reasoningChoices.map((choice: any) => [
-        choice.id,
-        choice.wireValue,
-      ]),
-    ).toEqual([
-      ['high', 'high'],
-      ['xhigh', 'xhigh'],
-    ])
+      f.service.capability('fixture', 'gpt-5.4')?.reasoning.defaultId,
+    ).toBe('xhigh')
     expect(saved['gpt-retired']).toEqual(manual['gpt-retired'])
     const call = await f.native().prepareCall('fixture', 'gpt-5.4')
     expect(
       call.model.reasoning?.efforts.find((effort) => effort.id === 'ultra')
         ?.name,
-    ).toBe('ultra → XHigh')
+    ).toBe('ultra')
   })
 
   it.each(['revision', 'stopped'])(
@@ -619,6 +1009,144 @@ describe('context settings and live model integration', () => {
       }
       expect(await pending).toBeInstanceOf(Error)
       expect(f.options()).toEqual(before)
+    },
+  )
+
+  it.each([
+    ['openai-responses', 'none'],
+    ['openai-responses', null],
+    ['openai-completions', 'none'],
+    ['openai-completions', null],
+  ] as const)(
+    'keeps explicit native mappings until automatic ownership is confirmed (%s, Off=%s)',
+    async (protocol, off) => {
+      const f = await fixture(protocol)
+      const model = 'gpt-5.4'
+      const manual = { off, high: 'vendor-high' }
+      await f.settings.write('llm-pi-ai', (current) => {
+        current.providers.fixture.models[0].reasoningEfforts = manual
+        return current
+      })
+      const adapter = f.native()
+      const send = async (reasoningEffort: string) => {
+        const call = await adapter.prepareCall('fixture', model)
+        for await (const _ of call.stream({
+          provider: 'fixture',
+          model,
+          reasoningEffort: ReasoningEffortId(reasoningEffort),
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        })) {
+        }
+        const body = f.requests.at(-1)
+        return [
+          call.model.reasoning?.efforts.map(({ id }) => id),
+          body.reasoning?.effort ?? body.reasoning_effort,
+        ]
+      }
+      expect((await send('high'))[1]).toBe('vendor-high')
+      const offBefore = await send('off')
+      f.models([{ id: model, reasoning_efforts: ['low', 'high'] }])
+      await f.service.refresh('fixture')
+      expect(await send('high')).toEqual([
+        ['off', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+        'vendor-high',
+      ])
+      expect(await send('off')).toEqual(offBefore)
+      expect((await send('xhigh'))[1]).toBe('xhigh')
+      expect(
+        f.settings.describe()[0]!.user.providers.fixture.models[0]
+          .reasoningEfforts,
+      ).toEqual(manual)
+      f.models([{ id: model }])
+      await f.service.refresh('fixture')
+      expect((await send('high'))[1]).toBe('vendor-high')
+      f.models([{ id: model, reasoning_efforts: ['low', 'high'] }])
+      await f.service.refresh('fixture', true)
+      await f.service.refresh('fixture')
+      expect((await send('high'))[1]).toBe('high')
+      expect(f.raw().providers.fixture.models[0].reasoningEfforts).toEqual(
+        manual,
+      )
+    },
+  )
+
+  it.each(['off', 'minimal'] as const)(
+    'keeps the native profile default %s when upstream adds a different default',
+    async (defaultReasoning) => {
+      const f = await fixture('openai-responses')
+      const model = 'gpt-5.4'
+      await f.settings.write('llm-pi-ai', (current) => {
+        current.providers.fixture.reasoning = defaultReasoning
+        current.providers.fixture.models[0].reasoningEfforts = {
+          off: 'none',
+          minimal: 'minimal',
+          low: 'low',
+          high: 'high',
+        }
+        return current
+      })
+      f.models([
+        {
+          id: model,
+          reasoning_efforts: ['low', 'high'],
+          default_reasoning_level: 'high',
+        },
+      ])
+      await f.service.refresh('fixture')
+      const call = await f.native().prepareCall('fixture', model)
+      expect(call.model.reasoning?.defaultEffort).toBe(defaultReasoning)
+      for await (const _ of call.stream({
+        provider: 'fixture',
+        model,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      } as any)) {
+      }
+      expect(f.requests.at(-1).reasoning?.effort).toBe(
+        defaultReasoning === 'off' ? 'none' : defaultReasoning,
+      )
+    },
+  )
+
+  it.each(['openai-responses', 'openai-completions'])(
+    'keeps native disabling from adding a default while allowing an explicit request (%s)',
+    async (protocol) => {
+      const f = await fixture(protocol)
+      const model = 'gpt-5.4'
+      await f.settings.write('llm-pi-ai', (current) => {
+        current.providers.fixture.models[0].reasoningEfforts = false
+        return current
+      })
+      f.models([
+        {
+          id: model,
+          reasoning_efforts: ['high'],
+          default_reasoning_level: 'high',
+        },
+      ])
+      await f.service.refresh('fixture')
+      const call = await f.native().prepareCall('fixture', model)
+      expect(call.model.reasoning?.defaultEffort).toBeUndefined()
+      expect(call.model.reasoning?.efforts.map(({ id }) => id)).toEqual([
+        'low',
+        'medium',
+        'high',
+        'xhigh',
+        'max',
+        'ultra',
+      ])
+      for (const effort of [undefined, 'high']) {
+        for await (const _ of call.stream({
+          provider: 'fixture',
+          model,
+          ...(effort === undefined
+            ? {}
+            : { reasoningEffort: ReasoningEffortId(effort) }),
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        })) {
+        }
+        const body = f.requests.at(-1)
+        expect(body.reasoning?.effort ?? body.reasoning_effort).toBe(effort)
+      }
     },
   )
 
@@ -655,7 +1183,7 @@ describe('context settings and live model integration', () => {
     ).toContain('high')
     expect(nativeCall.model.reasoning?.efforts).toContainEqual({
       id: 'xhigh',
-      name: 'xhigh → High',
+      name: 'xhigh',
     })
 
     const edited = rows(f.settings.describe()[0]!.user)
@@ -1402,6 +1930,7 @@ describe('context settings and live model integration', () => {
       service_tier: 'default',
       reasoning: { effort: 'medium' },
     })
+    expect(captured.prepare({})).toMatchObject({ proactiveUltra: false })
     expect(captured.prepare({}).payload).toMatchObject({
       reasoning: { effort: 'ultra' },
       service_tier: 'priority',
@@ -2030,7 +2559,7 @@ describe('context settings and live model integration', () => {
       })),
     ),
   )(
-    'does not invent reasoning for a non-reasoning builtin on its own endpoint ($protocol, $endpoint)',
+    'shows all levels without inventing a default for a non-reasoning builtin ($protocol, $endpoint)',
     async ({ protocol, endpoint }) => {
       const f = await fixture(protocol, true)
       const builtin = getBuiltinModels('openai').find(
@@ -2079,7 +2608,15 @@ describe('context settings and live model integration', () => {
         expect(payload).not.toHaveProperty('reasoning_effort')
         expect(payload.service_tier).toBe('default')
       }
-      expect(call.model).not.toHaveProperty('reasoning')
+      expect(call.model.reasoning?.efforts.map(({ id }) => id)).toEqual([
+        'low',
+        'medium',
+        'high',
+        'xhigh',
+        'max',
+        'ultra',
+      ])
+      expect(call.model.reasoning?.defaultEffort).toBeUndefined()
       expect(f.service.capability('openai', 'gpt-4o')!.reasoning).toEqual({
         status: 'unsupported',
         choices: [],
@@ -2088,15 +2625,21 @@ describe('context settings and live model integration', () => {
         f.service.status('openai').capabilities['gpt-4o']!.reasoning.status,
       ).toBe('unsupported')
       const sent = f.requests.length
-      for (const stream of [call.stream, adapter.stream.bind(adapter)])
-        await expect(async () => {
-          for await (const _ of stream({
-            ...options,
-            reasoningEffort: 'high',
-          })) {
-          }
-        }).rejects.toThrow(/unsupported reasoning level/)
-      expect(f.requests).toHaveLength(sent)
+      f.declineEffort('high')
+      for (const stream of [call.stream, adapter.stream.bind(adapter)]) {
+        const chunks = []
+        for await (const chunk of stream({
+          ...options,
+          reasoningEffort: 'high',
+        }))
+          chunks.push(chunk)
+        expect(JSON.stringify(chunks)).toContain(
+          'fixture gateway rejected high',
+        )
+      }
+      expect(f.requests).toHaveLength(sent + 2)
+      for (const body of f.requests.slice(sent))
+        expect(body.reasoning?.effort ?? body.reasoning_effort).toBe('high')
       f.fail()
       await expect(f.service.refresh('openai')).rejects.toThrow('offline')
       expect(f.service.capability('openai', 'gpt-4o')!.reasoning.status).toBe(
@@ -2194,14 +2737,21 @@ describe('context settings and live model integration', () => {
       expect(saved['gpt-4o']).toEqual({
         displayName: 'Saved model',
         contextWindow: 900000,
-        supportsReasoning: false,
-        reasoningChoices: [],
+        reasoningMode: 'auto',
         defaultServiceTier: 'fast',
       })
       expect(saved['gpt-retired']).toEqual(manual['gpt-retired'])
       expect(f.raw()).toEqual(raw)
       const next = await adapter.prepareCall('openai', 'gpt-4o')
-      expect(next.model).not.toHaveProperty('reasoning')
+      expect(next.model.reasoning?.efforts.map(({ id }) => id)).toEqual([
+        'low',
+        'medium',
+        'high',
+        'xhigh',
+        'max',
+        'ultra',
+      ])
+      expect(next.model.reasoning?.defaultEffort).toBeUndefined()
       expect(call.model.reasoning?.efforts.map(({ id }) => id)).toContain(
         'ultra',
       )
@@ -2272,6 +2822,12 @@ describe('context settings and live model integration', () => {
       if (protocol === 'openai-responses')
         expect(upstreamPayload.reasoning).toMatchObject({ effort: 'ultra' })
       else expect(upstreamPayload.reasoning_effort).toBe('ultra')
+      for await (const _ of next.stream(options)) {
+      }
+      const manualPayload = f.requests.at(-1)
+      expect(
+        manualPayload.reasoning?.effort ?? manualPayload.reasoning_effort,
+      ).toBe('low')
       expect(
         f.raw().providers.openai.modelOverrides['gpt-4o'].reasoningEfforts,
       ).toEqual({ high: 'low' })
