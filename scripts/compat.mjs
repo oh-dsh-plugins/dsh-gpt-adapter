@@ -53,6 +53,12 @@ export const compatibilityTargets = [
     peers: {
       '@deepseek-ai/cordis': '4.2.0-alpha.1',
       '@deepseek-ai/schemastery': '3.20.0-alpha.1',
+      // Newer prereleases require a different Cordis peer. Keep the strict npm
+      // fixture on the same compatible peer graph as the verified Alpha.2 host.
+      '@deepseek-ai/cordis-plugin-timer': '1.3.0-alpha.1',
+      '@deepseek-ai/cordis-plugin-loader': '1.2.0-alpha.1',
+      '@deepseek-ai/cordis-plugin-include': '1.2.0-alpha.1',
+      '@deepseek-ai/cordis-plugin-group': '1.2.0-alpha.1',
     },
   },
 ].map((target) => ({
