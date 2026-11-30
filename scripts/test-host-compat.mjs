@@ -489,10 +489,12 @@ try {
   assert.ok(modelRequests > requestsBeforeRefresh)
   let status = await invoke('status', { provider })
   assert.equal(status.enabled, true)
-  assert.ok(
-    JSON.parse(status.options.overridesJSON)['gpt-5.4'].reasoningChoices.some(
-      (choice) => choice.id === 'ultra',
-    ),
+  assert.deepEqual(JSON.parse(status.options.overridesJSON)['gpt-5.4'], {
+    reasoningMode: 'auto',
+  })
+  assert.deepEqual(
+    status.capabilities['gpt-5.4'].reasoning.choices.map((choice) => choice.id),
+    ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
   )
   await invoke('configure', {
     provider,
@@ -506,6 +508,13 @@ try {
   })
   status = await invoke('status', { provider })
   assert.equal(status.enabled, true)
+  assert.deepEqual(JSON.parse(status.options.overridesJSON)['gpt-5.4'], {
+    reasoningMode: 'auto',
+  })
+  assert.deepEqual(
+    status.capabilities['gpt-5.4'].reasoning.choices.map((choice) => choice.id),
+    ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  )
   assert.ok(status.models.some((model) => model.id === 'gpt-5.4'))
   const browserResult = await verifyModels(url)
   console.log(
