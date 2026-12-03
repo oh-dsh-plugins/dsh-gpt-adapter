@@ -9,7 +9,8 @@ import z from '@deepseek-ai/schemastery'
 const require = createRequire(import.meta.url)
 const modules = (name: string) =>
   name === '@deepseek-ai/dsh-client-store' ||
-  name === '@deepseek-ai/dsh-client-ui-primitives'
+  name === '@deepseek-ai/dsh-client-ui-primitives' ||
+  name === '@deepseek-ai/dsh-client-ui-primitives/client'
     ? {}
     : require(name)
 
@@ -40,11 +41,16 @@ describe('native bilingual integration', () => {
     const release = locale.register(NS, dictionaries)
     const t = locale.bind(NS)
     const upstream = 'Gateway Error: 模型 unavailable {request_id}'
+    const partialEnable = 'Ultrafast 回退已开启，偏好未完成清理；请刷新核对'
+    expect(translateOwnedError(partialEnable, t)).toBe(partialEnable)
     expect(translateOwnedError(upstream, t)).toBe(upstream)
     expect(
       translateOwnedError('model list request failed with HTTP 429', t),
     ).toContain('HTTP 429')
     locale.setLocale('en')
+    expect(translateOwnedError(partialEnable, t)).toBe(
+      'Ultrafast fallback is on. Preference cleanup did not finish. Refresh to check the current settings.',
+    )
     expect(
       translateOwnedError('模型 gpt-自定义 的 serviceTiers 格式无效', t),
     ).toBe('Invalid serviceTiers format for model gpt-自定义')

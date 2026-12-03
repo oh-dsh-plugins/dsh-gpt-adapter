@@ -112,7 +112,7 @@ const step = (
   agent: any,
   signal = new AbortController().signal,
 ) =>
-  ctx.get('tools')!.resolve({
+  (ctx.get('tools') as any).resolve({
     agent,
     modelSelection: { provider: 'fixture', model: 'fixture' },
     signal,
@@ -1051,7 +1051,7 @@ describe('Codex MCP ownership', () => {
       () => {
         settled = true
       },
-      (error) => {
+      (error: unknown) => {
         settled = true
         failure = error
       },

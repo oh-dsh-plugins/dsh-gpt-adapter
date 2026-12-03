@@ -1,7 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
-  cp,
   mkdir,
   mkdtemp,
   readFile,
@@ -18,7 +17,8 @@ import assert from 'node:assert/strict'
 import { chromium } from 'playwright-core'
 import { supportedDshVersions } from './compat.mjs'
 
-const [version, archivePath] = process.argv.slice(2)
+const [version, archivePath, adapterId = 'compat-pi'] = process.argv.slice(2)
+assert.ok(['compat-pi', 'llm-pi-ai'].includes(adapterId))
 if (!supportedDshVersions.includes(version) || !archivePath)
   throw new Error(
     'Usage: node scripts/test-host-compat.mjs <DSH version> <archive>',
@@ -44,12 +44,14 @@ const run = (command, args, cwd = fixture) => {
   if (result.status !== 0)
     throw new Error(`${command} exited with ${result.signal ?? result.status}`)
 }
-async function verifyModels(url) {
+async function verifyModels(url, invoke) {
   const browser = await chromium.launch({
     executablePath: process.env.DSH_COMPAT_CHROMIUM,
   })
+  const page = await browser.newPage({ locale: 'en-US' })
+  const errors = []
+  page.on('pageerror', (error) => errors.push(error.message))
   try {
-    const page = await browser.newPage({ locale: 'en-US' })
     page.setDefaultTimeout(12000)
     const response = await page.goto(url.href)
     assert.ok(
@@ -136,28 +138,58 @@ async function verifyModels(url) {
       .getByRole('button', { name: 'Sync now', exact: true })
       .waitFor({ state: 'visible' })
     assert.equal(await automatic.getAttribute('aria-checked'), 'true')
-    await settings.getByRole('button', { name: 'Add model provider' }).click()
-    const picker = settings.getByRole('combobox', {
-      name: 'Provider',
-      exact: true,
-    })
-    await picker.selectOption('openai')
-    let panel = picker.locator(
-      'xpath=ancestor::*[contains(@class, "_addPanel")][1]',
-    )
-    const openCustomized = async () => {
-      const summary = panel
-        .locator('summary')
-        .getByText('Customized settings', { exact: true })
-      if (
-        await panel
-          .locator('details:not([open]) > summary')
-          .filter({ hasText: 'Customized settings' })
-          .count()
-      )
-        await summary.click()
+    if (version === '0.2.3-alpha.3') {
+      await gatewayProvider
+        .getByRole('button', { name: /^Edit gateway-fixture$/i })
+        .click()
+      const picker = page.getByRole('dialog', { name: 'Choose models' })
+      await settings
+        .getByRole('button', { name: 'Fetch available models', exact: true })
+        .click()
+      await picker
+        .getByRole('checkbox', { name: 'gpt-5.4', exact: true })
+        .waitFor()
+      await picker.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await settings
+        .getByRole('button', { name: 'Cancel', exact: true })
+        .click()
     }
-    await openCustomized()
+    if (adapterId === 'compat-pi') {
+      await settings
+        .getByRole('button', { name: 'Add model provider', exact: true })
+        .click()
+      await settings
+        .getByRole('combobox', { name: 'Provider', exact: true })
+        .selectOption('anthropic')
+      await settings
+        .getByLabel('API key', { exact: true })
+        .fill('catalog-fixture-key')
+      await settings.getByRole('button', { name: 'Apply', exact: true }).click()
+      await settings
+        .getByRole('button', { name: /^Edit anthropic$/i })
+        .waitFor()
+    }
+    const panel = settings.locator('li').filter({
+      has: page.getByText(/^openai$/i),
+    })
+    const openEditor = async () => {
+      await panel.getByRole('button', { name: /^Edit openai$/i }).click()
+      if (version === '0.2.3-alpha.3') {
+        const toggle = panel.getByRole('button', {
+          name: 'Advanced settings',
+          exact: true,
+        })
+        if ((await toggle.getAttribute('aria-expanded')) === 'false')
+          await toggle.click()
+      } else {
+        const summary = panel.locator('summary').filter({
+          hasText: /^Customized settings$/,
+        })
+        if (!(await summary.evaluate((node) => node.parentElement.open)))
+          await summary.click()
+      }
+    }
+    await openEditor()
     const preset = () =>
       panel.getByRole('combobox', { name: 'Context window 1' })
     const expand = async () => {
@@ -171,8 +203,7 @@ async function verifyModels(url) {
     await panel
       .getByRole('textbox', { name: 'Display name 1' })
       .fill('GPT compatibility fixture')
-    const testReasoning = version === '0.2.3-alpha.2'
-    if (testReasoning) {
+    {
       await panel
         .getByRole('button', { name: 'Add model', exact: true })
         .click()
@@ -194,24 +225,54 @@ async function verifyModels(url) {
       '1M',
       'Custom',
     ])
-    if (
-      ['0.2.2-rc.1', '0.2.2-rc.5', '0.2.3-alpha.1', '0.2.3-alpha.2'].includes(
-        version,
-      )
-    ) {
-      await preset().selectOption('516k')
-      await panel.getByRole('button', { name: 'Apply', exact: true }).click()
+    {
+      assert.equal(await preset().inputValue(), 'default')
+      await preset().press('5')
+      assert.equal(await preset().inputValue(), '516k')
+      await panel
+        .getByRole('button', { name: 'Apply', exact: true })
+        .press('Enter')
       await page
         .getByRole('status')
         .getByText(/^Saved openai\.$/i)
         .waitFor()
-      const edit = settings.getByRole('button', { name: /^Edit openai$/i })
-      await edit.click()
-      panel = edit.locator('xpath=ancestor::li[1]')
-      await openCustomized()
+      await openEditor()
       await expand()
       assert.equal(await preset().inputValue(), '516k')
-      if (testReasoning) {
+      for (const choice of ['1m', 'custom', 'default', '516k']) {
+        await preset().selectOption(choice)
+        if (choice === 'custom')
+          await panel
+            .getByRole('textbox', {
+              name: 'Context window 1 custom value',
+              exact: true,
+            })
+            .fill('750K')
+        await panel.getByRole('button', { name: 'Apply', exact: true }).click()
+        await page
+          .getByRole('status')
+          .getByText(/^Saved openai\.$/i)
+          .waitFor()
+        await openEditor()
+        await expand()
+        assert.equal(await preset().inputValue(), choice)
+        if (choice === 'custom') {
+          const status = await invoke('status', { provider: 'openai' })
+          assert.equal(status.contextWindows['gpt-5.4'].effectiveTokens, 750000)
+        }
+      }
+      await page.emulateMedia({ colorScheme: 'dark' })
+      await page.setViewportSize({ width: 390, height: 844 })
+      await preset().scrollIntoViewIfNeeded()
+      const bounds = await preset().boundingBox()
+      assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 390)
+      await mkdir('.generated/compat-evidence', { recursive: true })
+      await page.screenshot({
+        path: `.generated/compat-evidence/${version}-${adapterId}-models.png`,
+      })
+      await page.emulateMedia({ colorScheme: 'light' })
+      await page.setViewportSize({ width: 1280, height: 800 })
+      {
         await page.keyboard.press('Escape')
         await settings.waitFor({ state: 'hidden' })
         const composer = page.locator('[data-composer-card]')
@@ -261,9 +322,16 @@ async function verifyModels(url) {
           .waitFor()
         return '516K persisted and latest effort followed both model switches'
       }
-      return 'presets visible, saved and reopened at 516K'
     }
-    return 'presets visible'
+  } catch (error) {
+    const visible = await page
+      .locator('body')
+      .innerText({ timeout: 2000 })
+      .catch(() => '')
+    throw new Error(
+      `${error.message}\nBrowser errors: ${errors.join('\n')}\nPage: ${visible.slice(-6000)}`,
+      { cause: error },
+    )
   } finally {
     await browser.close()
   }
@@ -285,43 +353,16 @@ try {
   upstream.listen(0, '127.0.0.1')
   await once(upstream, 'listening')
   const upstreamUrl = `http://127.0.0.1:${upstream.address().port}/v1`
-  const hostRoot = version === '0.2.3-alpha.1' ? join(fixture, 'host') : fixture
-  if (version === '0.2.3-alpha.1') {
-    await mkdir(hostRoot)
-    for (const name of [
-      'package.json',
-      'pnpm-workspace.yaml',
-      'pnpm-lock.yaml',
-    ])
-      await cp(
-        new URL(`./alpha1-host/${name}`, import.meta.url),
-        join(hostRoot, name),
-      )
-    run(
-      'pnpm',
-      [
-        'install',
-        '--frozen-lockfile',
-        '--ignore-scripts',
-        '--registry=https://registry.npmjs.org/',
-        '--prefer-offline',
-        '--store-dir',
-        join(fixture, 'store'),
-      ],
-      hostRoot,
-    )
-  } else {
-    run('npm', [
-      'install',
-      '--ignore-scripts',
-      '--no-audit',
-      '--no-fund',
-      '--save-exact',
-      '--prefer-offline',
-      '--registry=https://registry.npmjs.org/',
-      `@deepseek-ai/dsh@${version}`,
-    ])
-  }
+  const hostRoot = fixture
+  run('npm', [
+    'install',
+    '--ignore-scripts',
+    '--no-audit',
+    '--no-fund',
+    '--save-exact',
+    '--registry=https://registry.npmjs.org/',
+    `@deepseek-ai/dsh@${version}`,
+  ])
   const dsh = join(hostRoot, 'node_modules', '.bin', 'dsh')
   run(dsh, ['--version'])
   run(dsh, [
@@ -349,7 +390,10 @@ try {
     {
       id: 'gpt-adapter',
       config: {
-        routes: { 'gateway-fixture': { enabled: false } },
+        routes: {
+          'gateway-fixture': { enabled: false },
+          openai: { enabled: true },
+        },
         codexCompatibility: { enabled: true, codexHome },
       },
     },
@@ -376,17 +420,32 @@ try {
         },
       },
     },
-    // The isolated Alpha.2 browser test needs a real conversation. Linux CI
-    // need not have an XDG Documents directory for the first-use Workspace.
-    ...(version === '0.2.3-alpha.2'
-      ? [
-          {
-            id: 'workspace-controller',
-            config: { documentsDirectory: fixture },
-          },
-        ]
-      : []),
+    // Both isolated hosts need a real conversation without relying on XDG directories.
+    { id: 'workspace-controller', config: { documentsDirectory: fixture } },
   ]
+  const nativeUpdate = updates.find((entry) => entry.id === 'llm-pi-ai')
+  const nativeConfig = nativeUpdate.config
+  nativeConfig.providers.openai = { api: 'openai-responses', models: [] }
+  const additions = []
+  if (adapterId !== 'llm-pi-ai') {
+    nativeUpdate.disabled = true
+    delete nativeUpdate.config
+    additions.push({
+      id: adapterId,
+      name: '@deepseek-ai/dsh-llm-pi-ai',
+      config: nativeConfig,
+    })
+  }
+  if (version === '0.2.3-alpha.3') {
+    const profile = nativeConfig.providers['gateway-fixture']
+    delete nativeConfig.providers['gateway-fixture']
+    additions.push({
+      id: 'fixture-provider-row',
+      name: '@deepseek-ai/dsh-llm-pi-ai/provider',
+      config: { provider: 'gateway-fixture', ...profile },
+    })
+  }
+  if (additions.length) persisted.push({ insert: additions })
   // Writable profile settings are required here: command-line --patch overlays
   // deliberately prohibit the same configuration writes the UI exercises.
   for (const update of updates) {
@@ -400,43 +459,48 @@ try {
       }
   }
   await writeFile(patch, stringify(persisted))
-  host = spawn(
-    dsh,
-    ['--profile', 'web', '--no-open', '--host', '127.0.0.1', '--port', '0'],
-    { cwd: fixture, env, stdio: ['ignore', 'pipe', 'pipe'] },
-  )
-  exited = once(host, 'exit')
-  const url = await new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error('DSH web did not announce a URL')),
-      45000,
+  const startHost = async () => {
+    output = ''
+    host = spawn(
+      dsh,
+      ['--profile', 'web', '--no-open', '--host', '127.0.0.1', '--port', '0'],
+      { cwd: fixture, env, stdio: ['ignore', 'pipe', 'pipe'] },
     )
-    const capture = (chunk) => {
-      output = (output + chunk).slice(-16000)
-      const found = output.match(/dsh web:.*?(http:\/\/[^\s]+)/)
-      if (found) {
-        clearTimeout(timer)
-        resolve(new URL(found[1]))
+    exited = once(host, 'exit')
+    const nextUrl = await new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error('DSH web did not announce a URL')),
+        45000,
+      )
+      const capture = (chunk) => {
+        output = (output + chunk).slice(-16000)
+        const found = output.match(/dsh web:.*?(http:\/\/[^\s]+)/)
+        if (found) {
+          clearTimeout(timer)
+          resolve(new URL(found[1]))
+        }
       }
-    }
-    host.stdout.on('data', capture)
-    host.stderr.on('data', capture)
-    host.once('exit', (code) => {
-      clearTimeout(timer)
-      reject(new Error(`DSH web exited with ${code}`))
+      host.stdout.on('data', capture)
+      host.stderr.on('data', capture)
+      host.once('exit', (code) => {
+        clearTimeout(timer)
+        reject(new Error(`DSH web exited with ${code}`))
+      })
+      host.once('error', (error) => {
+        clearTimeout(timer)
+        reject(error)
+      })
     })
-    host.once('error', (error) => {
-      clearTimeout(timer)
-      reject(error)
-    })
-  })
-  if (url.hostname !== '127.0.0.1')
-    throw new Error('Expected a loopback DSH listener')
+    if (nextUrl.hostname !== '127.0.0.1')
+      throw new Error('Expected a loopback DSH listener')
+    return nextUrl
+  }
+  let url = await startHost()
   const login = await fetch(url, {
     redirect: 'manual',
     signal: AbortSignal.timeout(10000),
   })
-  const cookie = login.headers.get('set-cookie')?.split(';')[0]
+  let cookie = login.headers.get('set-cookie')?.split(';')[0]
   if (login.status !== 303 || !cookie)
     throw new Error(`DSH browser login returned ${login.status}`)
   const page = await fetch(url.origin, {
@@ -471,6 +535,26 @@ try {
   }
   assert.equal((await invoke('codexStatus')).enabled, true)
   const provider = 'gateway-fixture'
+  const address = (await invoke('providerAddresses')).find(
+    (entry) => entry.provider === provider,
+  )
+  assert.deepEqual(address, {
+    provider,
+    settingsNs:
+      version === '0.2.3-alpha.3' ? 'fixture-provider-row' : adapterId,
+    settingsPath: version === '0.2.3-alpha.3' ? [] : ['providers', provider],
+    ...(version === '0.2.3-alpha.3' ? { discoveryNs: adapterId } : {}),
+  })
+  assert.deepEqual(
+    (await invoke('providerAddresses')).find(
+      (entry) => entry.provider === 'anthropic',
+    ),
+    {
+      provider: 'anthropic',
+      settingsNs: adapterId,
+      settingsPath: ['providers', 'anthropic'],
+    },
+  )
   // Exercise SRC dispatch, including the optional parameter omitted by older
   // callers. Direct Service calls do not check the JavaScript Remote signature.
   await invoke('configure', { provider, enabled: false })
@@ -516,9 +600,22 @@ try {
     ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
   )
   assert.ok(status.models.some((model) => model.id === 'gpt-5.4'))
-  const browserResult = await verifyModels(url)
+  const browserResult = await verifyModels(url, invoke)
+  host.kill('SIGTERM')
+  await exited
+  url = await startHost()
+  const restartLogin = await fetch(url, {
+    redirect: 'manual',
+    signal: AbortSignal.timeout(10000),
+  })
+  cookie = restartLogin.headers.get('set-cookie')?.split(';')[0]
+  assert.equal(restartLogin.status, 303)
+  assert.ok(cookie)
+  const restored = await invoke('status', { provider: 'openai' })
+  assert.equal(restored.contextWindows['gpt-5.4'].mode, '516k')
+  assert.equal(restored.contextWindows['gpt-5.4'].effectiveTokens, 516000)
   console.log(
-    `DSH ${version}: verified SRC refresh/configure, optional arguments, confirmed browser sync/enable, ${browserResult}`,
+    `DSH ${version} (${adapterId}): verified actual provider addressing, SRC refresh/configure, browser sync/enable, presets across host restart, ${browserResult}`,
   )
 } catch (error) {
   if (output) console.error(output.replace(/https?:\/\/[^\s]+/g, '<url>'))

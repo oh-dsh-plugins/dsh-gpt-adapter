@@ -30,6 +30,7 @@ describe('plugin packaging and compatible composition', () => {
       'mode',
       'customTokens',
       'expectedRevision',
+      'expectedAddress',
     ])
     expect(
       host
@@ -42,6 +43,7 @@ describe('plugin packaging and compatible composition', () => {
       'capabilityCatalogUrl',
       'overridesJSON',
       'expectedRevision',
+      'expectedAddress',
     ])
   })
   it('exports every built entry and an additive valid bundle', async () => {

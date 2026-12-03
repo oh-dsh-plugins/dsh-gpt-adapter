@@ -14,9 +14,14 @@ import { installSettingsOverlay } from '../src/settings-overlay.js'
 import {
   ContextWindowPreset,
   ContextWindowPresetScope,
+  ManagedProviderAddresses,
   OwnedErrorMessage,
+  ProviderPresetScope,
+  useContextWindowPresets,
+  useVerifiedProvider,
 } from '../src/client/context-window-preset.js'
 import { nativeLocale, localeContext } from './client-locale-fixture.js'
+import { browserFactory } from './browser-factory-fixture.js'
 import { NS, dictionaries } from '../src/client/locales.js'
 
 const require = createRequire(import.meta.url)
@@ -46,9 +51,28 @@ afterEach(async () => {
   document.body.innerHTML = ''
 })
 
+let slotCore: any
 function modules(name: string): any {
+  if (
+    name === '@deepseek-ai/dsh-client-ui-slots' ||
+    name === '@deepseek-ai/dsh-client-ui-slots/client'
+  )
+    return (slotCore ??= browserFactory(
+      require.resolve(
+        require('@deepseek-ai/dsh-client-ui-slots/package.json').exports[
+          './client'
+        ]
+          ? '@deepseek-ai/dsh-client-ui-slots/client'
+          : '@deepseek-ai/dsh-client-ui-slots',
+      ),
+      modules,
+    ))
   if (name === '@deepseek-ai/dsh-client-store') return {}
-  if (name !== '@deepseek-ai/dsh-client-ui-primitives') return require(name)
+  if (
+    name !== '@deepseek-ai/dsh-client-ui-primitives' &&
+    name !== '@deepseek-ai/dsh-client-ui-primitives/client'
+  )
+    return require(name)
   return new Proxy(
     {
       AnimatedRows: ({ children }: any) =>
@@ -56,6 +80,7 @@ function modules(name: string): any {
       Tooltip: ({ children }: any) => children,
       IconPlusOutlineRegular: () => null,
       IconDragHandleOutlineRegular: () => null,
+      IconDragDotsFillRegular: () => null,
       IconChevronDownOutlineRegular: () => null,
       IconChevronRightOutlineRegular: () => null,
       IconTrashOutlineRegular: () => null,
@@ -97,22 +122,16 @@ function modules(name: string): any {
 }
 
 function settingsSchema(ctx: unknown) {
-  let Schema: any
-  const source = readFileSync(
+  const { SettingsSchemaService } = browserFactory(
     require.resolve('@deepseek-ai/dsh-client-ui-settings/client'),
-    'utf8',
-  ).replace(
-    'exports.apply',
-    'exports.SettingsSchemaService = SettingsSchemaService; exports.apply',
+    modules,
+    (source) =>
+      source.replace(
+        'exports.apply',
+        'exports.SettingsSchemaService = SettingsSchemaService; exports.apply',
+      ),
   )
-  new Function('window', source)({
-    __ModuleLoader__: {
-      load: (entry: any) => {
-        Schema = entry.factory(modules).SettingsSchemaService
-      },
-    },
-  })
-  return new Schema(ctx)
+  return new SettingsSchemaService(ctx)
 }
 
 function nativeComponents(adapted: NativeSource) {
@@ -122,6 +141,9 @@ function nativeComponents(adapted: NativeSource) {
     'validContextWindow',
     'isGptModel',
     'OwnedErrorMessage',
+    'ProviderPresetScope',
+    'useContextWindowPresets',
+    'useVerifiedProvider',
     adapted.body,
   )(
     modules,
@@ -129,6 +151,9 @@ function nativeComponents(adapted: NativeSource) {
     validContextWindow,
     isGptModel,
     OwnedErrorMessage,
+    ProviderPresetScope,
+    useContextWindowPresets,
+    useVerifiedProvider,
   )
 }
 
@@ -213,21 +238,9 @@ describe.each(packages)('native context presets (%s)', (packageName) => {
   const editor = (initial: any[], disabled = false, enabled = true) =>
     renderEditor(adapted, initial, disabled, enabled)
   it('updates native context drafts and save errors through the real locale slot renderer', async () => {
-    let renderer: any
-    const load = (source: string, capture: (value: any) => void) =>
-      new Function('window', source)({
-        __ModuleLoader__: {
-          load: (entry: any) => capture(entry.factory(modules)),
-        },
-      })
-    load(
-      readFileSync(
-        require.resolve('@deepseek-ai/dsh-client-ui-renderer/client'),
-        'utf8',
-      ),
-      (value) => {
-        renderer = value
-      },
+    const renderer = browserFactory(
+      require.resolve('@deepseek-ai/dsh-client-ui-renderer/client'),
+      modules,
     )
     const { Context } = require('@deepseek-ai/cordis')
     const ctx = new Context()
@@ -275,19 +288,39 @@ describe.each(packages)('native context presets (%s)', (packageName) => {
         }
       },
     }
+    const editorProps = {
+      namespace,
+      schema,
+      settingsPath: ['providers', 'fixture'],
+      provider: 'fixture',
+      operations,
+      t: (key: string) => key,
+      onClose() {},
+      declared: true,
+    }
     slots.register({ name: 'root', locale: NS }, ({ t }: any) =>
       React.createElement(
         ContextWindowPresetScope.Provider,
         { value: t },
-        React.createElement(native.ProviderEditor, {
-          namespace,
-          schema,
-          settingsPath: ['providers', 'fixture'],
-          provider: 'fixture',
-          operations,
-          t: (key: string) => key,
-          onClose() {},
-          declared: true,
+        React.createElement(ManagedProviderAddresses.Provider, {
+          value: new Map([
+            [
+              JSON.stringify([
+                'fixture',
+                'llm-pi-ai',
+                ['providers', 'fixture'],
+              ]),
+              {
+                provider: 'fixture',
+                settingsNs: 'llm-pi-ai',
+                settingsPath: ['providers', 'fixture'],
+              },
+            ],
+          ]),
+          children: React.createElement<typeof editorProps>(
+            native.ProviderEditor,
+            editorProps,
+          ),
         }),
       ),
     )
@@ -512,15 +545,36 @@ describe.each(packages)('native context presets (%s)', (packageName) => {
     await f.open(1)
     await f.open(2)
     await f.type('750.')
-    await act(async () => {
-      f.container
-        .querySelector('button[aria-label="reorderModel 1"]')!
-        .dispatchEvent(
-          new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }),
-        )
-    })
+    if (adapted.version === '0.2.3-alpha.3') {
+      // Alpha.3 permits dragging only folded rows; the native editor canonicalizes text on fold.
+      for (const position of [1, 2]) await f.open(position)
+      const rows = f.container.querySelectorAll('[data-row-key]')
+      const dataTransfer = { effectAllowed: '', dropEffect: '', setData() {} }
+      const drag = async (row: Element, type: string) =>
+        act(async () => {
+          const event = new Event(type, { bubbles: true, cancelable: true })
+          Object.defineProperties(event, {
+            dataTransfer: { value: dataTransfer },
+            clientY: { value: 1 },
+          })
+          row.dispatchEvent(event)
+        })
+      await drag(rows[0]!, 'dragstart')
+      await drag(rows[1]!, 'dragover')
+      await drag(rows[1]!, 'drop')
+      await f.open(2)
+    } else {
+      await act(async () => {
+        f.container
+          .querySelector('[aria-label="reorderModel 1"]')!
+          .dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }),
+          )
+      })
+      expect(f.custom(2)!.value).toBe('750.')
+    }
     expect(f.draft()[1].id).toBe('gpt-first')
-    expect(f.custom(2)!.value).toBe('750.')
+    expect(f.draft()[1].contextWindow).toBeNaN()
     await f.type('750K', 2)
     expect(f.draft()[1].contextWindow).toBe(750000)
   })
@@ -645,6 +699,8 @@ function client() {
   return {
     apply: (ctx: any) => {
       const ready = localeContext(ctx, modules, cleanup)
+      ready.on ??= () => () => {}
+      ready.remote ??= { $on: () => () => {} }
       loaded.apply(ready)
       return ready.locale
     },
@@ -729,6 +785,8 @@ function presetFixture(
     connection: {
       rpc: {
         call: async (_channel: string, endpoint: string) => {
+          if (endpoint.endsWith('/providerAddresses'))
+            return { ok: true, value: [] }
           calls.push(endpoint)
           return {
             ok: true,
@@ -854,201 +912,207 @@ describe.each(packages)('native Models entry (%s)', (packageName) => {
     )
   })
 
-  it('removes presets without remounting an open model editor', async () => {
-    let renderer: any
-    Object.assign(window, {
-      __ModuleLoader__: {
-        load: (entry: any) => {
-          renderer = entry.factory(modules)
-        },
-      },
-    })
-    new Function(
-      readFileSync(
+  it.each([true, false])(
+    'scopes presets to a verified editor (%s) and preserves the editor on removal',
+    async (verified) => {
+      const renderer = browserFactory(
         require.resolve('@deepseek-ai/dsh-client-ui-renderer/client'),
-        'utf8',
-      ),
-    )()
-    const { Context } = require('@deepseek-ai/cordis')
-    const ctx = new Context()
-    ctx.provide('modules', {
-      subscribeModules: () => () => {},
-      activeRecords: () => [],
-      resolveAsset: (path: string) => path,
-    })
-    renderer.apply(ctx)
-    const flags: unknown[] = []
-    const slots = ctx.slots
-    const locale = nativeLocale(modules)
-    slots.installLocale(locale)
-    const absentBinding = {
-      key: undefined,
-      hooks: {},
-      keyedHooks: {},
-      props: {},
-    }
-    const absentSource = {
-      getSnapshot: () => absentBinding,
-      subscribe: () => () => {},
-    }
-    slots.installScope('session', {
-      current: absentSource,
-      bindingSource: () => absentSource,
-    })
-    slots.register(
-      {
-        name: 'root',
-        children: { 'settings.section': { kind: 'list', scope: 'root' } },
-      },
-      (props: any) => {
-        flags.push(props.gptContextPresetControls)
-        return React.createElement(
-          'main',
-          null,
-          props.renderSlot('settings.section', {}),
-        )
-      },
-    )
-    const original = originalNative(adapted).ModelsSection
-    const value = {
-      providers: {
-        fixture: {
-          api: 'openai-responses',
-          models: [{ id: 'gpt-example', contextWindow: 750000 }],
-        },
-      },
-    }
-    const namespace = {
-      ns: 'llm-pi-ai',
-      revision: 1,
-      value,
-      user: value,
-      base: {},
-      schema: Config.toJSON(),
-    }
-    const snapshot = {
-      status: 'ready',
-      writable: true,
-      namespaces: new Map([[namespace.ns, namespace]]),
-      rows: [
-        {
-          entry: {
-            provider: 'fixture',
-            displayName: 'Fixture',
-            settingsNs: namespace.ns,
-            settingsPath: ['providers', 'fixture'],
-            declared: true,
-          },
-          configured: true,
-          models: [],
-        },
-      ],
-    }
-    const schema = settingsSchema(ctx)
-    slots.register(
-      {
-        name: 'settings.section',
-        id: 'models',
-        inject: () => ({
-          controller: { store: { getSnapshot: () => snapshot } },
-          useSnapshot: (select: (value: typeof snapshot) => unknown) =>
-            select(snapshot),
-          operations: {},
-          schema,
-          t: (key: string) => key,
-        }),
-        children: {
-          'settings.models.provider-card': { kind: 'keyed', scope: 'root' },
-          'settings.models.footer': { kind: 'list', scope: 'root' },
-        },
-      },
-      original,
-    )
-    const entry = slots.entries('settings.section')[0]
-    const container = document.createElement('div')
-    document.body.append(container)
-    const generation = generationFixture(adapted)
-    Object.assign(entry, { module: nativePackageId })
-    const dispose: Array<() => void> = []
-    await act(async () => {
-      client().apply({
-        locale,
-        effect: (action: () => () => void) => dispose.push(action()),
-        get: (name: string) => generation.get(name) ?? ctx.get(name),
-        on: () => () => {},
-        remote: { $on: () => () => {} },
-        connection: {
-          rpc: {
-            call: async () => ({
-              ok: true,
-              value: { enabled: false, models: [], status: { state: 'ready' } },
-            }),
-          },
-        },
-        slots: {
-          entries: (name: any) => slots.entries(name),
-          subscribe: (name: any, fn: any) => slots.subscribe(name, fn),
-          provideRoot: (contribution: any) => slots.provideRoot(contribution),
-          register: (options: any, component: any) =>
-            slots.register(options, component),
-          inject: (name: any, callback: any) => {
-            const release = slots.inject(name, callback)
-            dispose.push(release)
-            return release
-          },
-        },
-      })
-    })
-    let unmount!: () => void
-    await act(async () => {
-      unmount = ctx.uiRenderer.mount(container)
-    })
-    try {
-      expect(flags.at(-1)).toBe(true)
-      const mounted = entry.component
-      expect(mounted).not.toBe(original)
-      const button = (text: string) =>
-        [...container.querySelectorAll<HTMLButtonElement>('button')].find(
-          (entry) => entry.textContent === text,
-        )!
-      await act(async () => button('edit').click())
-      await act(async () =>
-        container
-          .querySelector<HTMLButtonElement>('[aria-label="modelAdvanced 1"]')!
-          .click(),
+        modules,
       )
-      const input = container.querySelector<HTMLInputElement>(
-        'input[placeholder="输入上下文窗口"]',
-      )!
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(
-          HTMLInputElement.prototype,
-          'value',
-        )!.set!.call(input, '760K')
-        input.dispatchEvent(new Event('input', { bubbles: true }))
+      const { Context } = require('@deepseek-ai/cordis')
+      const ctx = new Context()
+      ctx.provide('modules', {
+        subscribeModules: () => () => {},
+        activeRecords: () => [],
+        resolveAsset: (path: string) => path,
       })
-      expect(input.value).toBe('760K')
-      await act(async () => {
-        for (const fn of dispose.splice(0).reverse()) fn()
+      renderer.apply(ctx)
+      const flags: unknown[] = []
+      const slots = ctx.slots
+      const locale = nativeLocale(modules)
+      slots.installLocale(locale)
+      const absentBinding = {
+        key: undefined,
+        hooks: {},
+        keyedHooks: {},
+        props: {},
+      }
+      const absentSource = {
+        getSnapshot: () => absentBinding,
+        subscribe: () => () => {},
+      }
+      slots.installScope('session', {
+        current: absentSource,
+        bindingSource: () => absentSource,
       })
-      expect(entry.component).toBe(mounted)
-      expect(
-        container.querySelector('select[aria-label="contextWindow 1"]'),
-      ).toBeNull()
-      expect(
-        container.querySelector<HTMLInputElement>(
-          'input[aria-label="contextWindow 1"]',
-        )?.value,
-      ).toBe('760K')
-    } finally {
+      slots.register(
+        {
+          name: 'root',
+          children: { 'settings.section': { kind: 'list', scope: 'root' } },
+        },
+        (props: any) => {
+          flags.push(props.gptContextPresetControls)
+          return React.createElement(
+            'main',
+            null,
+            props.renderSlot('settings.section', {}),
+          )
+        },
+      )
+      const original = originalNative(adapted).ModelsSection
+      const value = {
+        providers: {
+          fixture: {
+            api: 'openai-responses',
+            models: [{ id: 'gpt-example', contextWindow: 750000 }],
+          },
+        },
+      }
+      const namespace = {
+        ns: 'llm-pi-ai',
+        revision: 1,
+        value,
+        user: value,
+        base: {},
+        schema: Config.toJSON(),
+      }
+      const snapshot = {
+        status: 'ready',
+        writable: true,
+        namespaces: new Map([[namespace.ns, namespace]]),
+        rows: [
+          {
+            entry: {
+              provider: 'fixture',
+              displayName: 'Fixture',
+              settingsNs: namespace.ns,
+              settingsPath: ['providers', 'fixture'],
+              declared: true,
+            },
+            configured: true,
+            models: [],
+          },
+        ],
+      }
+      const schema = settingsSchema(ctx)
+      slots.register(
+        {
+          name: 'settings.section',
+          id: 'models',
+          inject: () => ({
+            controller: { store: { getSnapshot: () => snapshot } },
+            useSnapshot: (select: (value: typeof snapshot) => unknown) =>
+              select(snapshot),
+            operations: {},
+            schema,
+            t: (key: string) => key,
+          }),
+          children: {
+            'settings.models.provider-card': { kind: 'keyed', scope: 'root' },
+            'settings.models.footer': { kind: 'list', scope: 'root' },
+          },
+        },
+        original,
+      )
+      const entry = slots.entries('settings.section')[0]
+      const container = document.createElement('div')
+      document.body.append(container)
+      const generation = generationFixture(adapted)
+      Object.assign(entry, { module: nativePackageId })
+      const dispose: Array<() => void> = []
       await act(async () => {
-        for (const fn of dispose.splice(0).reverse()) fn()
-        unmount()
+        client().apply({
+          locale,
+          effect: (action: () => () => void) => dispose.push(action()),
+          get: (name: string) => generation.get(name) ?? ctx.get(name),
+          on: () => () => {},
+          remote: { $on: () => () => {} },
+          connection: {
+            rpc: {
+              call: async (_channel: string, endpoint: string) => ({
+                ok: true,
+                value: endpoint.endsWith('/providerAddresses')
+                  ? [
+                      {
+                        provider: verified ? 'fixture' : 'other',
+                        settingsNs: 'llm-pi-ai',
+                        settingsPath: ['providers', 'fixture'],
+                      },
+                    ]
+                  : { enabled: false, models: [], status: { state: 'ready' } },
+              }),
+            },
+          },
+          slots: {
+            entries: (name: any) => slots.entries(name),
+            subscribe: (name: any, fn: any) => slots.subscribe(name, fn),
+            provideRoot: (contribution: any) => slots.provideRoot(contribution),
+            register: (options: any, component: any) =>
+              slots.register(options, component),
+            inject: (name: any, callback: any) => {
+              const release = slots.inject(name, callback)
+              dispose.push(release)
+              return release
+            },
+          },
+        })
       })
-      await ctx.fiber.dispose()
-    }
-    expect(entry.component).toBe(original)
-  })
+      let unmount!: () => void
+      await act(async () => {
+        unmount = ctx.uiRenderer.mount(container)
+      })
+      try {
+        expect(flags.at(-1)).toBe(true)
+        const mounted = entry.component
+        expect(mounted).not.toBe(original)
+        const button = (text: string) =>
+          [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+            (entry) => entry.textContent === text,
+          )!
+        await act(async () => button('edit').click())
+        await act(async () =>
+          container
+            .querySelector<HTMLButtonElement>('[aria-label="modelAdvanced 1"]')!
+            .click(),
+        )
+        expect(
+          !!container.querySelector('select[aria-label="contextWindow 1"]'),
+        ).toBe(verified)
+        const input = container.querySelector<HTMLInputElement>(
+          verified
+            ? 'input[placeholder="输入上下文窗口"]'
+            : 'input[aria-label="contextWindow 1"]',
+        )!
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(
+            HTMLInputElement.prototype,
+            'value',
+          )!.set!.call(input, '760K')
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+        expect(input.value).toBe('760K')
+        await act(async () => {
+          for (const fn of dispose.splice(0).reverse()) fn()
+        })
+        expect(entry.component).toBe(mounted)
+        expect(
+          container.querySelector('select[aria-label="contextWindow 1"]'),
+        ).toBeNull()
+        expect(
+          container.querySelector<HTMLInputElement>(
+            'input[aria-label="contextWindow 1"]',
+          )?.value,
+        ).toBe('760K')
+      } finally {
+        await act(async () => {
+          for (const fn of dispose.splice(0).reverse()) fn()
+          unmount()
+        })
+        await ctx.fiber.dispose()
+      }
+      expect(entry.component).toBe(original)
+    },
+  )
 
   it('keeps provider actions and speed registration available with localized preset feedback', async () => {
     const original = () => null

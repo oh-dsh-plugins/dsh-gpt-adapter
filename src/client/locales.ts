@@ -172,6 +172,26 @@ const errors = {
     'configuration changed during refresh; retry with the current provider settings',
     '同步期间配置已变更，请使用当前提供商设置重试',
   ],
+  ownerChanged: [
+    'Provider configuration ownership changed. Refresh and try again.',
+    '配置归属已变更，请刷新后重试',
+  ],
+  partialContextSave: [
+    'Model settings were saved. The old override remains and the save was not rolled back. Refresh to check the current values.',
+    '模型设置已保存，旧覆盖未清理，未执行恢复；请刷新核对',
+  ],
+  partialReasoningUpdate: [
+    'Automatic adaptation is enabled. The reasoning update did not finish. Refresh to check the current settings.',
+    '自动适配已启用，思考等级未完成更新；请刷新核对',
+  ],
+  partialUltrafastCleanup: [
+    'Ultrafast fallback is off. Preference cleanup did not finish. Refresh to check the current settings.',
+    'Ultrafast 回退已关闭，偏好未完成清理；请刷新核对',
+  ],
+  partialUltrafastEnable: [
+    'Ultrafast fallback is on. Preference cleanup did not finish. Refresh to check the current settings.',
+    'Ultrafast 回退已开启，偏好未完成清理；请刷新核对',
+  ],
   publicationChanged: [
     'configuration changed during publication',
     '保存模型列表时配置已变更，请重新同步',

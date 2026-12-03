@@ -1,10 +1,48 @@
 import React, { createContext, useContext, useState } from 'react'
 import { validContextWindow } from '../context-window.js'
+import {
+  addressKey,
+  type ProviderAddress,
+  type ProviderEditorAddress,
+} from '../provider-address.js'
 import { translateOwnedError, type Translator } from './locales.js'
 
 export const ContextWindowPresetScope = createContext<Translator | undefined>(
   undefined,
 )
+
+export const ManagedProviderAddresses = createContext<
+  ReadonlyMap<string, ProviderEditorAddress>
+>(new Map())
+
+export function useVerifiedProvider(
+  provider: string,
+  settingsNs: string,
+  settingsPath: ProviderAddress['settingsPath'],
+): ProviderEditorAddress | undefined {
+  return useContext(ManagedProviderAddresses).get(
+    addressKey({ provider, settingsNs, settingsPath }),
+  )
+}
+
+export function ProviderPresetScope({
+  enabled,
+  children,
+}: {
+  enabled: boolean
+  children: React.ReactNode
+}) {
+  const t = useContext(ContextWindowPresetScope)
+  return (
+    <ContextWindowPresetScope.Provider value={enabled ? t : undefined}>
+      {children}
+    </ContextWindowPresetScope.Provider>
+  )
+}
+
+export function useContextWindowPresets(): boolean {
+  return useContext(ContextWindowPresetScope) !== undefined
+}
 
 export function OwnedErrorMessage({ message }: { message: string }) {
   const t = useContext(ContextWindowPresetScope)

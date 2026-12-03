@@ -19,6 +19,11 @@ import { Context } from '@deepseek-ai/cordis'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import { FileSystemSkillProvider } from '@deepseek-ai/dsh-skill-filesystem'
 import ToolsService from '@deepseek-ai/dsh-tools'
+import {
+  installToolRoot,
+  toolDefinitions,
+  ReactLoopAgent,
+} from './tool-runtime-fixture.js'
 import * as McpClient from '@deepseek-ai/dsh-mcp-client'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import {
@@ -42,6 +47,7 @@ import {
 const cleanup: Array<() => Promise<unknown>> = []
 afterEach(async () => {
   while (cleanup.length) await cleanup.pop()!()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 async function directory() {
@@ -108,7 +114,7 @@ function mcpHost(ctx: Context) {
 async function attachAgent(ctx: Context, cwd: string) {
   // Cordis starts injected plugins asynchronously, as the Host does before session creation.
   await new Promise<void>((done) => setImmediate(done))
-  const agent: any = { cwd }
+  const agent: any = new ReactLoopAgent(cwd)
   const scope = createScope(ctx, agent)
   agent.ctx = scope.ctx
   await ctx.serial('agent/created', { agent, source: 'create' } as any)
@@ -116,12 +122,25 @@ async function attachAgent(ctx: Context, cwd: string) {
   return agent
 }
 async function preStep(ctx: Context, agent: any, signal?: AbortSignal) {
-  const admitted = await ctx.get('tools')!.resolve({
-    agent,
-    modelSelection: { provider: 'fixture', model: 'fixture' },
-    signal: signal ?? new AbortController().signal,
-  })
-  admitted?.dispose()
+  const tools = ctx.get('tools') as any
+  if (typeof tools.resolve === 'function') {
+    const admitted = await tools.resolve({
+      agent,
+      modelSelection: { provider: 'fixture', model: 'fixture' },
+      signal: signal ?? new AbortController().signal,
+    })
+    admitted?.dispose()
+  } else {
+    agent.phase = {
+      kind: 'running',
+      abort: { signal: signal ?? new AbortController().signal },
+    }
+    try {
+      await agent.preStep(undefined, { turn: 1, step: 1 })
+    } finally {
+      agent.phase = { kind: 'idle' }
+    }
+  }
 }
 async function httpMcp() {
   const fixture = {
@@ -1423,6 +1442,7 @@ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:q.id,result})+'\\n');});`,
       },
     } as any)
     await ctx.plugin(ToolsService)
+    await installToolRoot(ctx)
     const tools = ctx.get('tools') as ToolsService
     const runtime = installCodexCompatibility(ctx, {
       ...options,
@@ -1433,9 +1453,10 @@ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:q.id,result})+'\\n');});`,
     const a = await attachAgent(ctx, aDir),
       b = await attachAgent(ctx, bDir)
     const invoke = (agent: any) =>
-      tools
-        .definitions(agent)[0]!
-        .execute({}, { agent, signal: new AbortController().signal } as any)
+      toolDefinitions(tools, agent)[0]!.execute({}, {
+        agent,
+        signal: new AbortController().signal,
+      } as any)
     expect(JSON.stringify(await invoke(a))).toContain(aDir)
     expect(JSON.stringify(await invoke(b))).toContain(bDir)
     a.cwd = bDir
@@ -1708,6 +1729,7 @@ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:q.id,result})+'\\n');});`,
       },
     } as any)
     await ctx.plugin(ToolsService)
+    await installToolRoot(ctx)
     const tools = ctx.get('tools') as ToolsService
     const boundaries = new Map<any, number | null>()
     ;(ctx.get('agents') as any).turnBoundaryOf = (session: any) => ({
@@ -1728,12 +1750,13 @@ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:q.id,result})+'\\n');});`,
     boundaries.set(a.session, 10)
     boundaries.set(b.session, 20)
     const invoke = (agent: any) =>
-      tools
-        .definitions(agent)[0]!
-        .execute({ code: 'example()', title: 'unchanged' }, {
+      toolDefinitions(tools, agent)[0]!.execute(
+        { code: 'example()', title: 'unchanged' },
+        {
           agent,
           signal: new AbortController().signal,
-        } as any)
+        } as any,
+      )
     await Promise.all([invoke(a), invoke(b)])
     boundaries.set(a.session, 30)
     await invoke(a)
@@ -1792,6 +1815,7 @@ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:q.id,result})+'\\n');});`,
       },
     } as any)
     await ctx.plugin(ToolsService)
+    await installToolRoot(ctx)
     const tools = ctx.get('tools') as ToolsService
     let runtime!: ReturnType<typeof installCodexCompatibility>
     await ctx.plugin({
@@ -1807,37 +1831,34 @@ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:q.id,result})+'\\n');});`,
     })
     const a = await attachAgent(ctx, first),
       b = await attachAgent(ctx, second)
-    expect(tools.definitions()).toEqual([])
-    expect(tools.definitions(a).map((tool) => tool.name)).toEqual([
+    expect(toolDefinitions(tools)).toEqual([])
+    expect(toolDefinitions(tools, a).map((tool) => tool.name)).toEqual([
       'mcp__only_a__read',
     ])
     expect(
-      tools
-        .definitions(b)
+      toolDefinitions(tools, b)
         .map((tool) => tool.name)
         .sort(),
     ).toEqual(['mcp__fixture__read', 'mcp__only_b__read'])
     a.cwd = second
     await runtime.refresh()
     expect(
-      tools
-        .definitions(a)
+      toolDefinitions(tools, a)
         .map((tool) => tool.name)
         .sort(),
     ).toEqual(['mcp__fixture__read', 'mcp__only_b__read'])
     await put(join(first, '.codex/config.toml'), 'broken = [')
     a.cwd = first
     await runtime.refresh()
-    expect(tools.definitions(a)).toEqual([])
+    expect(toolDefinitions(tools, a)).toEqual([])
     expect(
-      tools
-        .definitions(b)
+      toolDefinitions(tools, b)
         .map((tool) => tool.name)
         .sort(),
     ).toEqual(['mcp__fixture__read', 'mcp__only_b__read'])
     await runtime.dispose()
-    expect(tools.definitions(a)).toEqual([])
-    expect(tools.definitions(b)).toEqual([])
+    expect(toolDefinitions(tools, a)).toEqual([])
+    expect(toolDefinitions(tools, b)).toEqual([])
   })
 
   it('coalesces repeated agent refreshes and lets a canceled caller stop waiting independently', async () => {
@@ -2379,8 +2400,29 @@ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:q.id,result})+'\\n');});`,
       const ctx = new Context()
       cleanup.push(() => ctx.fiber.dispose())
       mcpHost(ctx)
+      const Host = (McpClient as any).McpClientHost
+      if (Host) {
+        const mount = Host.prototype.mount
+        vi.spyOn(Host.prototype, 'mount').mockImplementation(function (
+          this: unknown,
+          config: unknown,
+        ) {
+          const instance = mount.call(this, config)
+          return {
+            ...instance,
+            async dispose() {
+              const closure = await instance.dispose()
+              return {
+                ...closure,
+                closeConfirmed: closure?.closeConfirmed ?? true,
+                cleanupError: 'fixture tool cleanup failed',
+              }
+            },
+          }
+        })
+      }
       const register = vi.fn(() => () => {
-        throw new Error('fixture tool cleanup failed')
+        if (!Host) throw new Error('fixture tool cleanup failed')
       })
       const admitted = vi.fn(async () => ({ dispose() {} }))
       ctx.provide('tools', {

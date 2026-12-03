@@ -14,5 +14,6 @@ declare module 'dsh-gpt-adapter/native-settings-styles' {
     | 'error',
     string
   >
+  export const panelCss: string
   export default styles
 }

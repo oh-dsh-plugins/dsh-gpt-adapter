@@ -36,6 +36,7 @@ async function fixture(
   savedSpeeds?: Record<string, string>,
   sharedHome?: string,
   useRuntime = false,
+  pendingManualCleanup = false,
 ) {
   const directory =
     sharedHome ?? (await mkdtemp(join(tmpdir(), 'dsh-context-test-')))
@@ -60,6 +61,10 @@ async function fixture(
         overridesJSON: '{}',
       },
     },
+  }
+  if (pendingManualCleanup) {
+    options.manualUltrafast = { fixture: true }
+    options.manualUltrafastCleanup = { fixture: true }
   }
   if (catalogOverrides) {
     raw.providers.openai = {
@@ -97,6 +102,7 @@ async function fixture(
   let descriptionReads = 0
   let headroomTokens = 65536
   let writeGate: Promise<void> | undefined
+  let beforeSettingsWrite: ((ns: string) => void) | undefined
   let afterCommit: (() => Promise<void>) | undefined
   const settings = {
     configure: () => () => {},
@@ -125,6 +131,9 @@ async function fixture(
       expected?: number,
     ) {
       if (writeGate) await writeGate
+      const before = beforeSettingsWrite
+      beforeSettingsWrite = undefined
+      before?.(ns)
       if (
         expected !== undefined &&
         settings.describe().find((row) => row.ns === ns)?.revision !== expected
@@ -145,9 +154,11 @@ async function fixture(
         const updated = Config(options)
         liveOptions.routes = updated.routes
         liveOptions.manualUltrafast = updated.manualUltrafast
+        liveOptions.manualUltrafastCleanup = updated.manualUltrafastCleanup
       }
       revisions[ns]!++
       ctx.emit('settings/document-updated', ns as any, revisions[ns]!)
+      ;(ctx.emit as (name: string) => void)('app-boot/config-reload')
       if (ns === 'llm-pi-ai' && afterCommit) {
         const wait = afterCommit
         afterCommit = undefined
@@ -197,19 +208,37 @@ async function fixture(
     ]),
   )
   const runtime = useRuntime ? new LlmRuntime(ctx) : undefined
+  let nativeConfig: any
+  const mountNative = () => {
+    if (nativeConfig && typeof nativeConfig.providers.get === 'function') {
+      ctx.emit('loader/volatile-update', [['providers']])
+      return
+    }
+    nativeConfig = native.Config(effective())
+    if (typeof nativeConfig.providers.get === 'function')
+      nativeConfig = {
+        ...nativeConfig,
+        providers: { get: () => effective().providers },
+      }
+    native.apply(ctx, nativeConfig)
+  }
   if (runtime) {
     const registered = vi.spyOn(runtime, 'registerAdapter')
-    native.apply(ctx, native.Config(effective()))
+    mountNative()
     adapter = registered.mock.calls[0]![1]
   } else
     ctx.provide('llm', {
       adapters,
-      listConfigurableProviders: () => [
-        {
-          provider: 'openai',
-          defaultBaseURL: getBuiltinModels('openai')[0]!.baseUrl,
-        },
-      ],
+      listConfigurableProviders: () =>
+        Object.keys(effective().providers ?? {}).map((provider) => ({
+          provider,
+          settingsNs: 'llm-pi-ai',
+          settingsPath: ['providers', provider],
+          defaultBaseURL:
+            provider === 'openai'
+              ? getBuiltinModels('openai')[0]!.baseUrl
+              : undefined,
+        })),
       registerAdapter: (providers: string[], value: LlmAdapter) => {
         adapter = value
         for (const provider of providers)
@@ -369,6 +398,9 @@ async function fixture(
       })
       return resume
     },
+    beforeSettingsWrite(action: (ns: string) => void) {
+      beforeSettingsWrite = action
+    },
     holdNextCommit: () => {
       let entered!: () => void, release!: () => void
       const started = new Promise<void>((resolve) => {
@@ -401,7 +433,7 @@ async function fixture(
       failCleanup = true
     },
     native() {
-      native.apply(ctx, native.Config(effective()))
+      mountNative()
       return adapter!
     },
     async legacy(value: any) {
@@ -424,6 +456,10 @@ describe('context settings and live model integration', () => {
     const ctx = new Context()
     cleanup.push(() => ctx.fiber.dispose())
     ctx.provide('settings', { describe: () => [] } as any)
+    ctx.provide('llm', {
+      listConfigurableProviders: () => [],
+      adapters: new Map(),
+    } as any)
     const service = new GptModels(ctx, { routes: {} }, 'gpt-adapter')
     const store = (service as any).store
     const saved = {
@@ -1289,7 +1325,8 @@ describe('context settings and live model integration', () => {
     f.failCleanup()
     const gate = f.holdNextCommit()
     const save = f.service.setContextWindow('fixture', 'gpt-5.4', '516k')
-    const rejected = expect(save).rejects.toThrow('恢复失败')
+    const rejected =
+      expect(save).rejects.toThrow('模型设置已保存，旧覆盖未清理')
     await gate.started
     f.model().contextWindow = 1000000
     f.revisions['llm-pi-ai']!++
@@ -1952,6 +1989,248 @@ describe('context settings and live model integration', () => {
         })!
         .prepare({ sessionId: 'speed-session' }).payload.service_tier,
     ).toBe('priority')
+  })
+
+  it('preserves dormant manual Ultrafast selections when enabling hits a revision conflict', async () => {
+    const provider = 'fixture'
+    const model = 'gpt-5.4'
+    const session = 'ultrafast-revision-conflict'
+    const key = JSON.stringify([session, provider, model])
+    const f = await fixture(undefined, false, false, undefined, {
+      [key]: 'manual-ultrafast',
+    })
+    const storage = (f.service as any).store as JsonStorage
+    expect(await storage.read<Record<string, string>>('speeds')).toMatchObject({
+      [key]: 'manual-ultrafast',
+    })
+    expect(f.service.status(provider).options.allowUnadvertisedUltrafast).toBe(
+      false,
+    )
+
+    f.beforeSettingsWrite((ns) => {
+      if (ns === 'gpt-adapter')
+        f.revisions['gpt-adapter'] = f.revisions['gpt-adapter']! + 1
+    })
+    await expect(
+      f.service.setUltrafastFallback(
+        provider,
+        true,
+        f.service.status(provider).optionsRevision,
+      ),
+    ).rejects.toThrow('revision conflict')
+    expect(await storage.read<Record<string, string>>('speeds')).toMatchObject({
+      [key]: 'manual-ultrafast',
+    })
+    expect(f.service.status(provider).options.allowUnadvertisedUltrafast).toBe(
+      false,
+    )
+
+    await f.service.setUltrafastFallback(
+      provider,
+      true,
+      f.service.status(provider).optionsRevision,
+    )
+    expect(f.options().manualUltrafast[provider]).toBe(true)
+    expect(
+      await storage.read<Record<string, string>>('speeds'),
+    ).not.toHaveProperty(key)
+  })
+
+  it.each(['gpt-5.4', 'gateway-model-v2'])(
+    'does not revive dormant manual requests while enabling %s',
+    async (id) => {
+      const provider = 'fixture'
+      const sessionId = 'ultrafast-cleanup-window' as Parameters<
+        GptModels['setSpeed']
+      >[0]
+      const key = JSON.stringify([sessionId, provider, id])
+      const f = await fixture(undefined, false, false, undefined, {
+        [key]: 'manual-ultrafast',
+      })
+      await f.settings.mutate('llm-pi-ai', [
+        {
+          op: 'set',
+          path: ['providers', provider, 'models'],
+          value: [{ id }],
+        },
+      ])
+      const base = { provider, id, name: id }
+      const manualSetting = (value: boolean) =>
+        f.settings.mutate('gpt-adapter', [
+          { op: 'set', path: ['manualUltrafast', provider], value },
+        ])
+      await manualSetting(true)
+      const earlier = f.service.capture(provider, id, base)!
+      expect(earlier.prepare({ sessionId }).payload.service_tier).toBe(
+        'ultrafast',
+      )
+      await manualSetting(false)
+      const storage = (f.service as any).store as JsonStorage
+      const write = storage.write.bind(storage)
+      let release!: () => void, entered!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const started = new Promise<void>((resolve) => {
+        entered = resolve
+      })
+      vi.spyOn(storage, 'write').mockImplementationOnce(async (...args) => {
+        entered()
+        await gate
+        return write(...args)
+      })
+      const enabling = f.service.setUltrafastFallback(
+        provider,
+        true,
+        f.service.status(provider).optionsRevision,
+      )
+      await started
+      const during = f.service.capture(provider, id, base)
+      try {
+        expect(f.options().manualUltrafast[provider]).toBe(true)
+        expect(earlier.prepare({ sessionId }).payload.service_tier).not.toBe(
+          'ultrafast',
+        )
+        expect(during?.prepare({ sessionId }).payload.service_tier).not.toBe(
+          'ultrafast',
+        )
+        expect(f.service.speed(sessionId, provider, id).selected).toBe(
+          'default',
+        )
+      } finally {
+        release()
+        await enabling
+      }
+      expect(during?.prepare({ sessionId }).payload.service_tier).not.toBe(
+        'ultrafast',
+      )
+      expect(
+        f.service.capture(provider, id, base)?.prepare({ sessionId }).payload
+          .service_tier,
+      ).not.toBe('ultrafast')
+      await f.service.setSpeed(sessionId, provider, id, 'manual-ultrafast')
+      expect(
+        f.service.capture(provider, id, base)?.prepare({ sessionId }).payload
+          .service_tier,
+      ).toBe('ultrafast')
+      expect(during?.prepare({ sessionId }).payload.service_tier).not.toBe(
+        'ultrafast',
+      )
+      expect(earlier.prepare({ sessionId }).payload.service_tier).not.toBe(
+        'ultrafast',
+      )
+    },
+  )
+
+  it.each(['speed storage', 'final settings write'] as const)(
+    'reports a committed Ultrafast enable when %s fails',
+    async (failure) => {
+      const provider = 'fixture'
+      const key = JSON.stringify([
+        'ultrafast-cleanup-failure',
+        provider,
+        'gpt-5.4',
+      ])
+      const f = await fixture(undefined, false, false, undefined, {
+        [key]: 'manual-ultrafast',
+      })
+      const storage = (f.service as any).store as JsonStorage
+      if (failure === 'speed storage') {
+        vi.spyOn(storage, 'write').mockRejectedValueOnce(new Error('disk full'))
+      } else {
+        const write = storage.write.bind(storage)
+        vi.spyOn(storage, 'write').mockImplementationOnce(async (...args) => {
+          await write(...args)
+          f.beforeSettingsWrite((ns) => {
+            if (ns === 'gpt-adapter') f.revisions[ns] = f.revisions[ns]! + 1
+          })
+        })
+      }
+
+      await expect(
+        f.service.setUltrafastFallback(
+          provider,
+          true,
+          f.service.status(provider).optionsRevision,
+        ),
+      ).rejects.toMatchObject({
+        message: 'Ultrafast 回退已开启，偏好未完成清理；请刷新核对',
+        cause: expect.objectContaining({
+          message:
+            failure === 'speed storage' ? 'disk full' : 'revision conflict',
+        }),
+      })
+      expect(f.options().manualUltrafast[provider]).toBe(true)
+      const saved = await storage.read<Record<string, string>>('speeds')
+      if (failure === 'speed storage')
+        expect(saved).toMatchObject({ [key]: 'manual-ultrafast' })
+      else expect(saved).not.toHaveProperty(key)
+      const base = { provider, id: 'gpt-5.4', name: 'GPT' }
+      const sessionId = 'ultrafast-cleanup-failure' as Parameters<
+        GptModels['setSpeed']
+      >[0]
+      const delayed = f.service.capture(provider, base.id, base)!
+      const tier = () =>
+        f.service.capture(provider, base.id, base)!.prepare({ sessionId })
+          .payload.service_tier
+      expect(tier()).not.toBe('ultrafast')
+      await f.service.setSpeed(
+        'unrelated-speed' as typeof sessionId,
+        provider,
+        base.id,
+        'fast',
+      )
+      expect(tier()).not.toBe('ultrafast')
+      await f.service.setUltrafastFallback(
+        provider,
+        true,
+        f.service.status(provider).optionsRevision,
+      )
+      expect(tier()).not.toBe('ultrafast')
+      await f.service.setSpeed(sessionId, provider, base.id, 'manual-ultrafast')
+      expect(tier()).toBe('ultrafast')
+      expect(delayed.prepare({ sessionId }).payload.service_tier).not.toBe(
+        'ultrafast',
+      )
+    },
+  )
+
+  it('keeps unfinished manual cleanup suppressed after reloading saved settings', async () => {
+    const provider = 'fixture'
+    const id = 'gpt-5.4'
+    const sessionId = 'ultrafast-restarted' as Parameters<
+      GptModels['setSpeed']
+    >[0]
+    const key = JSON.stringify([sessionId, provider, id])
+    const f = await fixture(
+      undefined,
+      false,
+      false,
+      undefined,
+      {
+        [key]: 'manual-ultrafast',
+      },
+      undefined,
+      false,
+      true,
+    )
+    const base = { provider, id, name: id }
+    const tier = () =>
+      f.service.capture(provider, id, base)!.prepare({ sessionId }).payload
+        .service_tier
+    expect(f.service.status(provider).options.allowUnadvertisedUltrafast).toBe(
+      true,
+    )
+    expect(f.service.speed(sessionId, provider, id).selected).toBe('default')
+    expect(tier()).not.toBe('ultrafast')
+    await f.service.setUltrafastFallback(
+      provider,
+      true,
+      f.service.status(provider).optionsRevision,
+    )
+    expect(tier()).not.toBe('ultrafast')
+    await f.service.setSpeed(sessionId, provider, id, 'manual-ultrafast')
+    expect(tier()).toBe('ultrafast')
   })
 
   it('keeps manual Ultrafast independent of model and metadata while preserving advertised selections', async () => {
@@ -3396,9 +3675,14 @@ describe('context settings and live model integration', () => {
       })
       const next = await adapter.prepareCall('fixture', 'gpt-5.4')
       expect(next.model.context).toEqual({ contextWindow: 1000000 })
+      const nextSnapshot = (adapter as any).current()
+      const nextSdk =
+        nextSnapshot.models === snapshot.models
+          ? sdk
+          : vi.spyOn(nextSnapshot.models, 'stream')
       const newChunks = []
       for await (const chunk of next.stream(options)) newChunks.push(chunk)
-      expect(sdk.mock.calls.at(-1)![0]).toMatchObject({
+      expect(nextSdk.mock.calls.at(-1)![0]).toMatchObject({
         contextWindow: 1000000,
       })
       expect(newChunks.at(-1)).toMatchObject({
@@ -3419,14 +3703,15 @@ describe('context settings and live model integration', () => {
           ],
         ).toBe(1234)
       }
+      // A saved context window now belongs to the native profile even after adaptation stops.
       await f.service.configure('fixture', false)
       expect(
         (await adapter.prepareCall('fixture', 'gpt-5.4')).model.context,
-      ).toEqual({ contextWindow: nativeCapacity })
+      ).toEqual({ contextWindow: 1000000 })
       await f.ctx.fiber.dispose()
       expect(
         (await adapter.prepareCall('fixture', 'gpt-5.4')).model.context,
-      ).toEqual({ contextWindow: nativeCapacity })
+      ).toEqual({ contextWindow: 1000000 })
     },
   )
 })

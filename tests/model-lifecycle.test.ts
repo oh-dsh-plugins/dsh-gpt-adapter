@@ -51,14 +51,14 @@ async function fixture() {
         revision: revisions['gpt-adapter'],
       },
     ],
-    async mutate(ns: string, operations: any[], expected?: number) {
+    async write(
+      ns: string,
+      change: (current: typeof options) => typeof options,
+      expected?: number,
+    ) {
       if (expected !== undefined && expected !== revisions[ns])
         throw new Error('revision conflict')
-      for (const operation of operations) {
-        let parent: any = options
-        for (const part of operation.path.slice(0, -1)) parent = parent[part]
-        parent[operation.path.at(-1)] = operation.value
-      }
+      Object.assign(options, change(structuredClone(options)))
       revisions[ns]!++
       ctx.emit('settings/document-updated', ns as any, revisions[ns]!)
     },
@@ -68,7 +68,14 @@ async function fixture() {
     resolve: vi.fn(async () => ({ value: 'fixture-key' })),
   }
   ctx.provide('credentials', credentials as any)
-  ctx.provide('llm', { listConfigurableProviders: () => [] } as any)
+  ctx.provide('llm', {
+    listConfigurableProviders: () =>
+      Object.keys(raw.providers).map((provider) => ({
+        provider,
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', provider],
+      })),
+  } as any)
   const request = vi.fn(
     async (url: string) =>
       new Response(

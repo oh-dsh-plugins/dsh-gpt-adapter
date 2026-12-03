@@ -25,6 +25,7 @@ function fixture(
   }
   let raw: any = { providers: { fixture: structuredClone(user) } }
   let revision = 1
+  let onCommit: (() => void) | undefined
   let failCleanup = false
   const legacy = structuredClone(overrides)
   const normalize = (value: any) => ({
@@ -51,6 +52,7 @@ function fixture(
         Config(next)
         raw = next
         revision++
+        onCommit?.()
       },
     },
   }
@@ -67,6 +69,20 @@ function fixture(
   ]
   // Exercise settings and snapshot metadata for a registered native route.
   const service: any = Object.create(GptModels.prototype)
+  service.ctx = {
+    llm: {
+      listConfigurableProviders: () => [
+        {
+          provider: 'fixture',
+          settingsNs: 'llm-pi-ai',
+          settingsPath: ['providers', 'fixture'],
+        },
+      ],
+    },
+  }
+  service.addressOwners = new Map()
+  service.runners = new Map()
+  service.runnerStates = new Map()
   service.adapterState = () => 'ready'
   service.nativeDescribe = settings.describe.bind(settings)
   service.options = {
@@ -104,6 +120,13 @@ function fixture(
         for (const edit of edits) delete legacy[edit.modelId]?.contextWindow
         service.options.routes.fixture.overridesJSON = JSON.stringify(legacy)
       },
+    },
+    undefined,
+    (listener) => {
+      onCommit = listener
+      return () => {
+        onCommit = undefined
+      }
     },
   )
   disposers.push(dispose)

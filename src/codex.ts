@@ -1238,7 +1238,7 @@ export function installCodexCompatibility(
       if (closed) return
       if (!config.importMcpServers) return
       mcpContext = child
-      child.effect(() => installMcpPreparation(child.tools, ensureAgent))
+      child.effect(() => installMcpPreparation(child.tools, ensureAgent, child))
       child.on('agent/disposed', ({ agent }: any) => disposeAgent(agent))
       child.on('agent/status', ({ agent, status }: any) => {
         const owner = agents.get(agent)

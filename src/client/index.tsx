@@ -23,13 +23,17 @@ import type {
   PropsLocale,
 } from '@deepseek-ai/dsh-client-ui-slots'
 import type { GptModels } from '../host.js'
+import type {
+  ProviderAddress,
+  ProviderEditorAddress,
+} from '../provider-address.js'
 import type { SpeedSelection } from '../types.js'
 import type { ClientContext } from './compat-slots.js'
 import type {
   ModelDirectoryState,
   ModelDirectoryResolver,
 } from '@deepseek-ai/dsh-client-ui-model-selection/client'
-import styles from 'dsh-gpt-adapter/native-settings-styles'
+import styles, { panelCss } from 'dsh-gpt-adapter/native-settings-styles'
 import { installNativeContextPresets } from './native-context-settings.js'
 import { installReasoningSelection } from './reasoning-selection.js'
 import {
@@ -87,12 +91,15 @@ export function apply(ctx: Context): void {
   ) {
     const [value, setValue] = useState<{ key: string; value: T }>()
     const [error, setError] = useState('')
-    const controls = useRef<{
-      invalidate(): void
-      pause(): void
-      resume(): void
-      resumeAndRead(): Promise<T | undefined>
-    }>()
+    const controls = useRef<
+      | {
+          invalidate(): void
+          pause(): void
+          resume(): void
+          resumeAndRead(): Promise<T | undefined>
+        }
+      | undefined
+    >(undefined)
     const key = JSON.stringify(args)
     useEffect(() => {
       setValue(undefined)
@@ -160,6 +167,7 @@ export function apply(ctx: Context): void {
                 ? failure.message
                 : dictionaries.en.readFailed,
             )
+            completeReaders(undefined)
           }
         } finally {
           clearTimeout(deadline)
@@ -261,31 +269,42 @@ export function apply(ctx: Context): void {
         controls.current?.resumeAndRead() ?? Promise.resolve(undefined),
     }
   }
-  function useProvider(provider: string) {
+  function useProvider(provider: string, expectedAddress?: ProviderAddress) {
+    const occurrence = JSON.stringify(expectedAddress)
     const query = useRead<ProviderStatus>(
       'status',
-      { provider },
+      { provider, expectedAddress },
       !!provider,
       30000,
     )
     const [error, setError] = useState('')
     const [busy, setBusy] = useState(false)
     const requests = useRef({ sequence: 0, writing: false })
+    const recoverSave = useRef<((status: ProviderStatus) => void) | undefined>(
+      undefined,
+    )
     useEffect(() => {
       requests.current.sequence++
       requests.current.writing = false
+      recoverSave.current = undefined
       setBusy(false)
       setError('')
       return () => {
         requests.current.sequence++
       }
-    }, [provider])
+    }, [provider, occurrence])
+    useEffect(() => {
+      if (query.error || !query.value || !recoverSave.current) return
+      const adopt = recoverSave.current
+      recoverSave.current = undefined
+      adopt(query.value)
+    }, [query.error, query.value])
     async function act(
       method: string,
       args: Record<string, unknown>,
       saved?: true | ((status: ProviderStatus) => void),
     ) {
-      if (requests.current.writing) return
+      if (requests.current.writing || !query.value || query.error) return false
       requests.current.writing = true
       const sequence = ++requests.current.sequence
       query.pause()
@@ -293,12 +312,16 @@ export function apply(ctx: Context): void {
       setError('')
       let reading = false
       try {
-        await call(method, args)
+        await call(method, { ...args, expectedAddress })
         if (sequence !== requests.current.sequence) return false
         if (saved) {
           reading = true
           const status = await query.resumeAndRead()
-          if (!status || sequence !== requests.current.sequence) return false
+          if (sequence !== requests.current.sequence) return false
+          if (!status) {
+            if (typeof saved === 'function') recoverSave.current = saved
+            return false
+          }
           if (typeof saved === 'function') saved(status)
         }
         return true
@@ -318,7 +341,12 @@ export function apply(ctx: Context): void {
         }
       }
     }
-    return { value: query.value, error: error || query.error, busy, act }
+    return {
+      value: query.value,
+      error: error || query.error,
+      busy: busy || !!query.error,
+      act,
+    }
   }
   function AdvancedSettings({
     provider,
@@ -465,7 +493,11 @@ export function apply(ctx: Context): void {
     configured,
     t,
   }: PropsRuntime<'settings.models.provider-card'> & PropsLocale<typeof NS>) {
-    const { value, error, busy, act } = useProvider(provider.provider)
+    const { value, error, busy, act } = useProvider(provider.provider, {
+      provider: provider.provider,
+      settingsNs: provider.settingsNs,
+      settingsPath: provider.settingsPath,
+    })
     const presetsUnavailable = useSyncExternalStore(
       (listener) => contextPresets?.subscribe(listener) ?? (() => {}),
       () => contextPresets?.getSnapshot() ?? false,
@@ -473,6 +505,7 @@ export function apply(ctx: Context): void {
     const stale = value?.models.filter((model) => model.stale).length ?? 0
     return (
       <section className={styles.customized} aria-label={t('title')}>
+        <style>{panelCss}</style>
         <div className={styles.rowHead}>
           <span className={styles.rowName}>{t('autoAdapt')}</span>
           <div className={styles.rowActions}>
@@ -735,16 +768,75 @@ export function apply(ctx: Context): void {
       ctx.get('modules' as never),
     )
     contextPresets = presets
-    try {
-      const dispose = ctx.slots.register(
-        { name: 'settings.models.provider-card', key: 'llm-pi-ai', locale: NS },
-        ProviderExtras,
-      )
-      return () => {
+    const registered = new Map<string, () => void>()
+    const name = 'settings.models.provider-card'
+    let active = true
+    let request: AbortController | undefined
+    const updateKeys = (keys: Set<string>) => {
+      for (const [key, dispose] of registered) {
+        if (keys.has(key)) continue
         dispose()
+        registered.delete(key)
+      }
+      for (const key of keys) {
+        if (
+          registered.has(key) ||
+          ctx.slots.entries(name).some((entry) => entry.options.key === key)
+        )
+          continue
+        registered.set(
+          key,
+          ctx.slots.register({ name, key, locale: NS }, ProviderExtras),
+        )
+      }
+    }
+    const refresh = async () => {
+      request?.abort()
+      const pending = new AbortController()
+      request = pending
+      try {
+        const addresses = await call<ProviderEditorAddress[]>(
+          'providerAddresses',
+          {},
+          pending.signal,
+        )
+        if (active && request === pending) {
+          presets.setAddresses(addresses)
+          updateKeys(
+            new Set([
+              'llm-pi-ai',
+              ...addresses.map((address) => address.settingsNs),
+            ]),
+          )
+        }
+      } catch (error) {
+        if (active && !pending.signal.aborted)
+          ctx.logger?.warn('GPT provider UI discovery failed', error)
+      }
+    }
+    try {
+      updateKeys(new Set(['llm-pi-ai']))
+      const changed = () => {
+        void refresh()
+      }
+      const disposers = [
+        ctx.on('connection/reset', changed),
+        ctx.remote.$on('settings/document-updated', changed),
+        ctx.remote.$on('llm/adapters-updated', changed),
+      ]
+      void refresh()
+      return () => {
+        active = false
+        request?.abort()
+        for (const dispose of disposers) dispose()
+        for (const dispose of registered.values()) dispose()
+        registered.clear()
         presets.dispose()
       }
     } catch (error) {
+      active = false
+      request?.abort()
+      for (const dispose of registered.values()) dispose()
       presets.dispose()
       throw error
     }
