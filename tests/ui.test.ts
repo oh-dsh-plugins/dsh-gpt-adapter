@@ -27,7 +27,11 @@ afterEach(async () => {
 
 function modules(name: string) {
   if (name === '@deepseek-ai/dsh-client-store') return {}
-  if (name !== '@deepseek-ai/dsh-client-ui-primitives') return require(name)
+  if (
+    name !== '@deepseek-ai/dsh-client-ui-primitives' &&
+    name !== '@deepseek-ai/dsh-client-ui-primitives/client'
+  )
+    return require(name)
   return new Proxy(
     {
       Button: forwardRef<
@@ -138,6 +142,12 @@ function loadClient() {
   }
 }
 
+const providerAddress = {
+  provider: 'fixture',
+  settingsNs: 'llm-pi-ai',
+  settingsPath: ['providers', 'fixture'],
+}
+
 async function composerFixture(
   handler: (
     endpoint: string,
@@ -178,7 +188,14 @@ async function composerFixture(
     get: () => ({ directoryFor: () => ({ store }) }),
     on: subscribe,
     remote: { $on: subscribe },
-    connection: { rpc: { call: rpc } },
+    connection: {
+      rpc: {
+        call: (...args: Parameters<typeof rpc>) =>
+          args[1].endsWith('/providerAddresses')
+            ? Promise.resolve({ ok: true, value: [providerAddress] })
+            : rpc(...args),
+      },
+    },
     slots: {
       entries: () => [],
       subscribe: () => () => {},
@@ -215,8 +232,9 @@ async function composerFixture(
       selection = { current: { provider: 'fixture', model } }
       for (const fn of listeners) fn()
     },
+    // The provider-key registrations remain owned by the plugin after composer unmount.
     subscriptions: () =>
-      [...events.values()].reduce((sum, entries) => sum + entries.size, 0),
+      [...events.values()].reduce((sum, entries) => sum + entries.size, 0) - 3,
     unmount: () => {
       root.unmount()
       roots.splice(roots.indexOf(root), 1)
@@ -267,17 +285,21 @@ async function providerFixture(
           endpoint: string,
           payload: { args: Record<string, unknown> },
         ) => {
+          if (endpoint.endsWith('/providerAddresses'))
+            return { ok: true, value: [providerAddress] }
+          expect(payload.args.expectedAddress).toEqual(providerAddress)
+          const { expectedAddress: _address, ...args } = payload.args
           if (
             endpoint.endsWith('/refresh') ||
             endpoint.endsWith('/configure')
           ) {
-            writes.push(payload.args)
+            writes.push(args)
             if (endpoint.endsWith('/configure'))
               options = { ...options, enabled: payload.args.enabled === true }
             return { ok: true }
           }
           if (endpoint.endsWith('/setUltrafastFallback')) {
-            writes.push(payload.args)
+            writes.push(args)
             if (payload.args.expectedRevision !== revision)
               return { ok: false, error: { message: 'revision conflict' } }
             options = {
@@ -288,7 +310,7 @@ async function providerFixture(
             return { ok: true }
           }
           if (endpoint.endsWith('/updateOptions')) {
-            writes.push(payload.args)
+            writes.push(args)
             if (payload.args.expectedRevision !== revision)
               return {
                 ok: false,
@@ -343,7 +365,7 @@ async function providerFixture(
   await act(async () =>
     root.render(
       React.createElement(components.get('settings.models.provider-card')!, {
-        provider: { provider: 'fixture' },
+        provider: providerAddress,
         configured: true,
       }),
     ),
@@ -386,6 +408,94 @@ async function providerFixture(
 }
 
 describe('built client contributions', () => {
+  it('diffs verified provider card keys without replacing occupied cells or reinstalling presets', async () => {
+    const entries = new Map<
+      string,
+      { options: { key: string }; component: unknown }
+    >()
+    const occupied = { options: { key: 'occupied-pi' }, component: () => null }
+    entries.set('occupied-pi', occupied)
+    const events = new Map<string, Set<() => void>>()
+    const owned: Array<() => void> = []
+    const subscribe = (name: string, listener: () => void) => {
+      const listeners = events.get(name) ?? new Set<() => void>()
+      events.set(name, listeners)
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    }
+    const address = (settingsNs: string) => ({ ...providerAddress, settingsNs })
+    let addresses = [address('custom-pi-a'), address('occupied-pi')]
+    let held: Promise<any> | undefined
+    const register = vi.fn((options: any, component: unknown) => {
+      if (options.name !== 'settings.models.provider-card') return () => {}
+      const entry = { options, component }
+      entries.set(options.key, entry)
+      return () => {
+        if (entries.get(options.key) === entry) entries.delete(options.key)
+      }
+    })
+    const presets = vi.fn(() => () => {})
+    const ctx: any = {
+      effect: (run: () => unknown) => {
+        const stop = run()
+        if (typeof stop === 'function') owned.push(stop as () => void)
+      },
+      get: (name: string) =>
+        name === 'modelDirectories' ? { directoryFor: vi.fn() } : undefined,
+      on: subscribe,
+      remote: { $on: subscribe },
+      connection: {
+        rpc: { call: async () => held ?? { ok: true, value: addresses } },
+      },
+      slots: {
+        entries: (name: string) =>
+          name === 'settings.models.provider-card' ? [...entries.values()] : [],
+        subscribe: presets,
+        register,
+        inject: (_name: string, run: () => () => void) => {
+          owned.push(run())
+        },
+      },
+    }
+    loadClient().apply(ctx)
+    await act(async () => {})
+    expect([...entries.keys()].sort()).toEqual([
+      'custom-pi-a',
+      'llm-pi-ai',
+      'occupied-pi',
+    ])
+    expect(entries.get('occupied-pi')).toBe(occupied)
+    const unchanged = entries.get('llm-pi-ai')
+    let release!: (value: any) => void
+    held = new Promise<any>((resolve) => {
+      release = resolve
+    })
+    for (const listener of events.get('connection/reset')!) listener()
+    held = undefined
+    addresses = [address('custom-pi-b')]
+    for (const listener of events.get('settings/document-updated')!) listener()
+    await act(async () => {})
+    release({ ok: true, value: [address('custom-pi-a')] })
+    await act(async () => {})
+    expect([...entries.keys()].sort()).toEqual([
+      'custom-pi-b',
+      'llm-pi-ai',
+      'occupied-pi',
+    ])
+    expect(entries.get('llm-pi-ai')).toBe(unchanged)
+    expect(presets).toHaveBeenCalledOnce()
+    expect(
+      register.mock.calls.filter(([options]) => options.key === 'llm-pi-ai'),
+    ).toHaveLength(1)
+    while (owned.length) owned.pop()!()
+    expect([...entries.values()]).toEqual([occupied])
+    expect(
+      [...events.values()].every((listeners) => listeners.size === 0),
+    ).toBe(true)
+  })
+
   it.each(['enable', 'refresh'])(
     'asks before %s replaces custom reasoning and cancel makes no write',
     async (action) => {
@@ -716,6 +826,32 @@ describe('built client contributions', () => {
     expect(f.writes.map((write) => write.expectedRevision)).toEqual([1, 2])
     expect(f.options().refreshIntervalMs).toBe(3000)
     expect(f.container.querySelector('[role=alert]')).toBeNull()
+  })
+
+  it('blocks stale card actions after an ownership error and recovers after a valid read', async () => {
+    const f = await providerFixture({
+      canConfigureUltrafastFallback: true,
+      read: (count, response) =>
+        count === 2
+          ? { ok: false, error: { message: '配置归属已变更，请刷新后重试' } }
+          : response,
+    })
+    const automatic = () =>
+      f.container.querySelector<HTMLButtonElement>('button[role=switch]')!
+    expect(automatic().disabled).toBe(false)
+    await f.invalidate()
+    expect(f.container.querySelector('[role=alert]')?.textContent).toContain(
+      '配置归属已变更',
+    )
+    expect(automatic().disabled).toBe(true)
+    const actions = [
+      ...f.container.querySelectorAll<HTMLButtonElement>('button'),
+    ]
+    expect(actions.every((button) => button.disabled)).toBe(true)
+    await act(async () => automatic().click())
+    expect(f.writes).toEqual([])
+    await f.invalidate()
+    expect(automatic().disabled).toBe(false)
   })
 
   it('adopts externally updated sync options before editing and saves their revision', async () => {
@@ -1297,7 +1433,7 @@ describe('built client contributions', () => {
     await act(async () => {
       root.render(
         React.createElement(components.get('settings.models.provider-card')!, {
-          provider: { provider: 'fixture' },
+          provider: providerAddress,
           configured: true,
         }),
       )

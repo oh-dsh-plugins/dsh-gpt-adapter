@@ -2,7 +2,11 @@ import React from 'react'
 import type { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { StoredEntry } from '@deepseek-ai/dsh-client-ui-slots'
 import { nativeModelsRuntimes } from 'dsh-gpt-adapter/native-context-settings'
-import { ContextWindowPresetScope } from './context-window-preset.js'
+import {
+  ContextWindowPresetScope,
+  ManagedProviderAddresses,
+} from './context-window-preset.js'
+import { addressKey, type ProviderEditorAddress } from '../provider-address.js'
 import { nativeModelGeneration } from './native-model-generation.js'
 import type { Translator } from './locales.js'
 
@@ -29,6 +33,8 @@ export function installNativeContextPresets(
     for (const listener of listeners) listener()
   }
   const getEnabled = () => !disposed
+  let addresses: ReadonlyMap<string, ProviderEditorAddress> = new Map()
+  const getAddresses = () => addresses
   const publish = (next: boolean) => {
     if (unavailable === next || disposed) return
     unavailable = next
@@ -120,13 +126,16 @@ export function installNativeContextPresets(
         }
       }, [selected])
       const enabled = React.useSyncExternalStore(subscribe, getEnabled)
+      const managed = React.useSyncExternalStore(subscribe, getAddresses)
       const Selected = selected
       return (
-        <ContextWindowPresetScope.Provider
-          value={enabled && Selected !== original ? t : undefined}
-        >
-          <Selected {...props} />
-        </ContextWindowPresetScope.Provider>
+        <ManagedProviderAddresses.Provider value={managed}>
+          <ContextWindowPresetScope.Provider
+            value={enabled && Selected !== original ? t : undefined}
+          >
+            <Selected {...props} />
+          </ContextWindowPresetScope.Provider>
+        </ManagedProviderAddresses.Provider>
       )
     }
     try {
@@ -154,6 +163,23 @@ export function installNativeContextPresets(
   return {
     getSnapshot: () => unavailable,
     subscribe,
+    setAddresses(next: readonly ProviderEditorAddress[]) {
+      if (disposed) return
+      const keys = new Map(
+        next.map((address) => [addressKey(address), address]),
+      )
+      if (
+        keys.size === addresses.size &&
+        [...keys].every(
+          ([key, address]) =>
+            addresses.has(key) &&
+            addresses.get(key)?.discoveryNs === address.discoveryNs,
+        )
+      )
+        return
+      addresses = keys
+      notify()
+    },
     dispose() {
       if (disposed) return
       disposed = true

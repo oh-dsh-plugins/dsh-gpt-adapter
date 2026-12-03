@@ -44,13 +44,11 @@ const runtimes = compatibilityTargets.map((target) => {
   return { adapter, menu, settings }
 })
 const sha256 = (source) => createHash('sha256').update(source).digest('hex')
-const settingsStyles = runtimes[0].settings.settingsStyles
+const settingsStyles = Object.fromEntries(
+  runtimes.map(({ settings }) => [settings.version, settings.settingsStyles]),
+)
 const nativeContextSettings = []
 for (const { settings } of runtimes) {
-  if (
-    JSON.stringify(settings.settingsStyles) !== JSON.stringify(settingsStyles)
-  )
-    throw new Error('Unsupported native Models styles for ' + settings.version)
   const factorySha256 = sha256(settings.factorySource)
   const existing = nativeContextSettings.find(
     (candidate) => candidate.factorySha256 === factorySha256,
@@ -100,11 +98,11 @@ await build({
             import * as JSX from 'react/jsx-runtime';
             import * as Primitives from '@deepseek-ai/dsh-client-ui-primitives';
             import * as Store from '@deepseek-ai/dsh-client-store';
-            import { ContextWindowPreset, OwnedErrorMessage } from ${JSON.stringify(fileURLToPath(new URL('../src/client/context-window-preset.tsx', import.meta.url)))};
+            import { ContextWindowPreset, OwnedErrorMessage, ProviderPresetScope, useContextWindowPresets, useVerifiedProvider } from ${JSON.stringify(fileURLToPath(new URL('../src/client/context-window-preset.tsx', import.meta.url)))};
             import { isGptModel } from ${JSON.stringify(fileURLToPath(new URL('../src/capabilities.ts', import.meta.url)))};
             import { validContextWindow } from ${JSON.stringify(fileURLToPath(new URL('../src/context-window.ts', import.meta.url)))};
             function nativeRequire(name) {
-              const modules = {'react': React, 'react/jsx-runtime': JSX, '@deepseek-ai/dsh-client-ui-primitives': Primitives, '@deepseek-ai/dsh-client-store': Store};
+              const modules = {'react': React, 'react/jsx-runtime': JSX, '@deepseek-ai/dsh-client-ui-primitives': Primitives, '@deepseek-ai/dsh-client-ui-primitives/client': Primitives, '@deepseek-ai/dsh-client-store': Store};
               if (!(name in modules)) throw new Error('Unsupported native Models dependency: ' + name);
               return modules[name];
             }
@@ -141,7 +139,11 @@ await build({
           }),
         )
         build.onLoad({ filter: /.*/, namespace: 'gpt-native' }, () => ({
-          contents: 'export default ' + JSON.stringify(settingsStyles),
+          contents: `
+            const styles = ${JSON.stringify(settingsStyles)};
+            export const panelCss = '.gpt-adapter-customized {border: 1px solid var(--border-color); border-radius: 8px; margin-top: 12px;} .gpt-adapter-customized > summary {padding: 10px 12px; cursor: pointer;} .gpt-adapter-customizedBody {padding: 0 12px 12px;}';
+            export default styles[window.__DSH_BOOT__?.release?.version] ?? styles[${JSON.stringify(compatibilityTargets[0].version)}];
+          `,
           loader: 'js',
         }))
       },

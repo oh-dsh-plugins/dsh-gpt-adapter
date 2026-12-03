@@ -1,4 +1,4 @@
-import { Service, type Context } from '@deepseek-ai/cordis'
+import { Service, symbols, type Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { Remote, bindTypertRemote } from '@deepseek-ai/dsh-typert-protocol'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
@@ -11,7 +11,18 @@ import { activeReasoning, supportsProactiveUltra } from './codex-ultra.js'
 import { ModelSynchronizer } from './runtime.js'
 import { restoreSnapshot, syncCacheKey, syncConfigKey } from './sync.js'
 import { JsonStorage } from './storage.js'
-import { Config as NativeConfig, PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
+import {
+  addressKey,
+  profileAt,
+  withProfile,
+  type ProviderAddress,
+  type ProviderEditorAddress,
+} from './provider-address.js'
+import {
+  apply as applyPiAi,
+  Config as NativeConfig,
+  PiAiAdapter,
+} from '@deepseek-ai/dsh-llm-pi-ai'
 import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -253,9 +264,11 @@ function validSessionSpeeds(value: unknown): value is SessionSpeeds {
 
 type SettingsRead = {
   rows: any[]
-  descriptor: any
+  providers: Map<string, ProviderAddress & { defaultBaseURL?: string }>
+  owners: Map<string, object>
   routes: PluginConfig['routes']
   manualUltrafast: Record<string, boolean>
+  manualUltrafastCleanup: Record<string, boolean>
   snapshots: Map<string, SyncSnapshot>
   overrides: Map<string, Record<string, ModelOverride>>
   models: WeakMap<object, Map<string, any>>
@@ -266,6 +279,8 @@ type SettingsRead = {
 export type PluginConfig = {
   routes: Record<string, RouteOptions>
   manualUltrafast?: Record<string, boolean>
+  /** Persisted with enable so interrupted cleanup cannot restore old selections. */
+  manualUltrafastCleanup?: Record<string, boolean>
   codexCompatibility?: Partial<CodexCompatibilityConfig>
 }
 
@@ -276,6 +291,7 @@ export const Config: z<
   {
     routes: { get(): PluginConfig['routes'] }
     manualUltrafast: { get(): Record<string, boolean> }
+    manualUltrafastCleanup: { get(): Record<string, boolean> }
     codexCompatibility: CodexCompatibilityConfig
   }
 > = z
@@ -297,6 +313,7 @@ export const Config: z<
       .default({})
       .volatile(),
     manualUltrafast: z.dict(z.boolean()).default({}).volatile(),
+    manualUltrafastCleanup: z.dict(z.boolean()).default({}).volatile(),
     codexCompatibility: z
       .object({
         enabled: z.boolean().default(true),
@@ -440,7 +457,7 @@ declare module '@deepseek-ai/cordis' {
 export class GptModels extends Service {
   codex?: CodexCompatibilityRuntime
   contextWriter: ContextWindowWriter | undefined
-  modelRevision: ((rows: any[]) => number) | undefined
+  modelRevision: ((rows: any[], provider: string) => number) | undefined
   readonly typertRemote: ReturnType<typeof bindTypertRemote>
   private readonly runners = new Map<string, ModelSynchronizer>()
   private readonly runnerStates = new Map<
@@ -469,6 +486,10 @@ export class GptModels extends Service {
   private closed = false
   private speedWrites: Promise<void> = Promise.resolve()
   private nativeRead: { snapshot: object; read: SettingsRead } | undefined
+  private readonly addressOwners = new Map<
+    string,
+    { key: string; token: object }
+  >()
 
   constructor(
     ctx: Context,
@@ -486,6 +507,11 @@ export class GptModels extends Service {
     })
     ctx.on('llm/models-updated', () => {
       this.nativeRead = undefined
+    })
+    // Observe every directory transition before microtask reconciliation. An
+    // A → B → A change must invalidate writes captured by the first owner.
+    ctx.on('llm/adapters-updated', () => {
+      this.readSettings()
     })
     ctx.on('credentials/reference-updated', (ref) => {
       if (this.closed) return
@@ -638,29 +664,75 @@ export class GptModels extends Service {
       for (const provider of affected)
         this.ctx.emit('llm/models-updated', provider)
     }
-    this.ctx.on('settings/document-updated', (ns) => {
-      if (
-        (ns !== 'llm-pi-ai' && ns !== this.settingsNs) ||
-        scheduled ||
-        this.closed
-      )
-        return
+    const scheduleReconcile = () => {
+      if (this.closed) return
+      this.readSettings()
+      if (scheduled) return
       scheduled = true
       queueMicrotask(() => {
         scheduled = false
         reconcile()
       })
+    }
+    this.ctx.on('llm/adapters-updated', scheduleReconcile)
+    this.ctx.on('settings/document-updated', (ns) => {
+      const read = this.readSettings()
+      if (
+        ns === this.settingsNs ||
+        [...read.providers.values()].some((entry) => entry.settingsNs === ns)
+      )
+        scheduleReconcile()
     })
     // Settings events emitted during awaited cache work predate this listener.
     reconcile()
   }
 
   private readSettings(rows = this.nativeDescribe()): SettingsRead {
+    const providers = new Map(
+      this.ctx.llm
+        .listConfigurableProviders()
+        .filter(
+          (entry) =>
+            typeof entry.settingsNs === 'string' &&
+            Array.isArray(entry.settingsPath),
+        )
+        .map(
+          (entry) =>
+            [
+              entry.provider,
+              { ...entry, settingsPath: [...entry.settingsPath] },
+            ] as const,
+        ),
+    )
+    const owners = new Map<string, object>()
+    for (const provider of new Set([
+      ...providers.keys(),
+      ...this.addressOwners.keys(),
+    ])) {
+      const address = providers.get(provider)
+      const key = address
+        ? addressKey(address) + ':' + this.adapterState(provider)
+        : ''
+      const previous = this.addressOwners.get(provider)
+      if (previous?.key !== key) {
+        this.addressOwners.set(provider, { key, token: {} })
+        if (previous) {
+          this.runners.get(provider)?.dispose()
+          this.runners.delete(provider)
+          this.runnerStates.delete(provider)
+          this.snapshots.delete(provider)
+          this.nativeRead = undefined
+        }
+      }
+      owners.set(provider, this.addressOwners.get(provider)!.token)
+    }
     return {
       rows,
-      descriptor: rows.find((entry) => entry.ns === 'llm-pi-ai'),
+      providers,
+      owners,
       routes: this.options.routes,
       manualUltrafast: this.options.manualUltrafast ?? {},
+      manualUltrafastCleanup: this.options.manualUltrafastCleanup ?? {},
       snapshots: new Map(this.snapshots),
       overrides: new Map(),
       models: new WeakMap(),
@@ -671,7 +743,27 @@ export class GptModels extends Service {
   }
 
   private configuredProfiles(read = this.readSettings()): Record<string, any> {
-    return read.descriptor?.value?.providers ?? {}
+    return Object.fromEntries(
+      [...read.providers].flatMap(([provider, address]) => {
+        if (this.adapterState(provider) !== 'ready') return []
+        const descriptor = read.rows.find(
+          (entry) => entry.ns === address.settingsNs,
+        )
+        const profile = profileAt(descriptor?.value, address.settingsPath)
+        return profile ? [[provider, profile]] : []
+      }),
+    )
+  }
+
+  private assertOwnership(provider: string, read: SettingsRead): void {
+    const current = this.readSettings()
+    if (
+      this.closed ||
+      current.owners.get(provider) !== read.owners.get(provider) ||
+      !current.providers.has(provider) ||
+      this.adapterState(provider) !== 'ready'
+    )
+      throw new Error('配置归属已变更，请刷新后重试')
   }
 
   private modelIndex(read: SettingsRead, profile: Record<string, any>) {
@@ -848,27 +940,31 @@ export class GptModels extends Service {
   }
 
   private profile(provider: string, read = this.readSettings()) {
-    const descriptor = read.descriptor
-    const value = descriptor?.value as
-      | {
-          providers?: Record<
-            string,
-            {
-              baseURL?: string
-              api?: string
-              reasoning?: string
-              apiKeyEnv?: string
-              defaultContextWindow?: number
-              models?: Array<{ id: string; [key: string]: unknown }>
-              modelOverrides?: Record<string, Record<string, unknown>>
-            }
-          >
-        }
-      | undefined
-    const profile = value?.providers?.[provider]
-    if (!descriptor || !profile)
+    const address = read.providers.get(provider)
+    const descriptor = read.rows.find(
+      (entry) => entry.ns === address?.settingsNs,
+    )
+    const profile = address
+      ? profileAt(descriptor?.value, address.settingsPath)
+      : undefined
+    if (
+      !address ||
+      !descriptor ||
+      !profile ||
+      this.adapterState(provider) !== 'ready'
+    )
       throw new Error('Configure this provider in Settings → Models first')
-    return { descriptor, profile }
+    return {
+      address,
+      descriptor,
+      profile: profile as {
+        api?: string
+        apiKeyEnv?: string
+        baseURL?: string
+        models?: any[]
+        [key: string]: any
+      },
+    }
   }
 
   private apiKeyRef(provider: string, profile: { apiKeyEnv?: string }) {
@@ -879,8 +975,9 @@ export class GptModels extends Service {
   }
 
   private async routeConfig(provider: string): Promise<SyncConfig> {
-    const { profile } = this.profile(provider)
-    const options = this.routeOptions(provider, profile)
+    const read = this.readSettings()
+    const { profile } = this.profile(provider, read)
+    const options = this.routeOptions(provider, profile, read)
     if (!options?.enabled) throw new Error('GPT adaptation is disabled')
     const protocol = profile.api ?? 'openai-responses'
     if (protocol !== 'openai-completions' && protocol !== 'openai-responses')
@@ -890,9 +987,8 @@ export class GptModels extends Service {
       throw new Error('Save an API key on the existing provider card first')
     const credential = await this.ctx.credentials.resolve(credentialRef(ref))
     if (!credential) throw new Error('Provider API key is unavailable')
-    const defaults = this.ctx.llm
-      .listConfigurableProviders()
-      .find((entry: { provider: string }) => entry.provider === provider)
+    this.assertOwnership(provider, read)
+    const defaults = read.providers.get(provider)
     const baseUrl = profile.baseURL ?? defaults?.defaultBaseURL
     if (!baseUrl) throw new Error('Set the provider base URL')
     const overrides = parseModelOverrides(options.overridesJSON)
@@ -915,6 +1011,7 @@ export class GptModels extends Service {
     // This switch changes request selection, not the model-list runner inputs.
     const { allowUnadvertisedUltrafast: _, ...syncOptions } = options ?? {}
     return JSON.stringify([
+      read.providers.get(provider),
       profile.api,
       profile.baseURL,
       profile.apiKeyEnv,
@@ -925,12 +1022,9 @@ export class GptModels extends Service {
   private routeIdentity(provider: string, read: SettingsRead): string {
     const { profile } = this.profile(provider, read)
     return JSON.stringify([
+      read.providers.get(provider),
       profile.api ?? 'openai-responses',
-      profile.baseURL ??
-        this.ctx.llm
-          .listConfigurableProviders()
-          .find((entry: { provider: string }) => entry.provider === provider)
-          ?.defaultBaseURL,
+      profile.baseURL ?? read.providers.get(provider)?.defaultBaseURL,
       this.apiKeyRef(provider, profile),
       this.routeOptions(provider, profile, read)?.capabilityCatalogUrl ?? '',
     ])
@@ -976,7 +1070,7 @@ export class GptModels extends Service {
       snapshot.configKey !== syncConfigKey(config)
     )
       throw new Error('configuration changed during publication')
-    const { profile } = this.profile(provider, read)
+    const { address, profile } = this.profile(provider, read)
     const existing = profile.models ?? []
     const ids = new Set(existing.map((model) => model.id))
     const added = snapshot.models
@@ -992,16 +1086,17 @@ export class GptModels extends Service {
         typeof installSettingsOverlay
       >[0]
       await settings.write!(
-        'llm-pi-ai',
+        address.settingsNs,
         (current: any) => {
           assertCurrent()
-          current.providers ??= {}
-          current.providers[provider] ??= {}
-          current.providers[provider].models = models
-          return current
+          this.assertOwnership(provider, read)
+          return withProfile(current, address.settingsPath, {
+            ...profileAt(current, address.settingsPath),
+            models,
+          })
         },
-        this.modelsRevision(read),
-        [['providers', provider, 'models']],
+        this.modelsRevision(read, provider),
+        [[...address.settingsPath, 'models']],
       )
     }
     assertCurrent()
@@ -1025,7 +1120,75 @@ export class GptModels extends Service {
   }
 
   @Remote
-  status(provider: string) {
+  providerAddresses(): ProviderEditorAddress[] {
+    type Mount = {
+      options: { id: string }
+      moduleNamespace?: { apply?: unknown }
+      fiber?: { ctx: Context }
+    }
+    const read = this.readSettings()
+    const activeSettings = new Set(read.rows.map((row) => row.ns))
+    const editor = this.ctx.get?.('configEditor' as never) as
+      { entries(): Mount[] } | undefined
+    const mounts = new Map(
+      editor
+        ?.entries()
+        .filter((entry) => entry.fiber && activeSettings.has(entry.options.id))
+        .map((entry) => [entry.options.id, entry]),
+    )
+    return [...read.providers.values()].flatMap(
+      ({ provider, settingsNs, settingsPath }) => {
+        const mount = mounts.get(settingsNs)
+        if (!mount) return []
+        const address = { provider, settingsNs, settingsPath }
+        const state = this.adapterState(provider)
+        if (
+          settingsPath.length === 2 &&
+          settingsPath[0] === 'providers' &&
+          settingsPath[1] === provider &&
+          mount.moduleNamespace?.apply === applyPiAi &&
+          state !== 'native'
+        )
+          return [address]
+        if (settingsPath.length || state !== 'ready') return []
+        try {
+          const row = createRequire(import.meta.url)(
+            '@deepseek-ai/dsh-llm-pi-ai/provider',
+          )
+          if (mount.moduleNamespace?.apply !== row.apply) return []
+          const scoped = mount.fiber!.ctx.get('piAiProviders' as never) as
+            | { [symbols.original]?: { ctx?: Context }; ctx?: Context }
+            | undefined
+          const owner = (scoped?.[symbols.original] ?? scoped)?.ctx?.fiber
+          const discoveryNs = owner?.entry?.options.id
+          // The registry can be provisioned by a child fiber of the adapter.
+          return discoveryNs &&
+            mounts.get(discoveryNs)?.moduleNamespace?.apply === applyPiAi
+            ? [{ ...address, discoveryNs }]
+            : []
+        } catch {
+          // Alpha.2 has no independent provider-row export.
+          return []
+        }
+      },
+    )
+  }
+
+  private assertCardAddress(
+    provider: string,
+    expected?: ProviderAddress,
+  ): void {
+    if (!expected) return
+    const read = this.readSettings()
+    const current = read.providers.get(provider)
+    if (!current || addressKey(current) !== addressKey(expected))
+      throw new Error('配置归属已变更，请刷新后重试')
+    this.assertOwnership(provider, read)
+  }
+
+  @Remote
+  status(provider: string, expectedAddress?: ProviderAddress) {
+    this.assertCardAddress(provider, expectedAddress)
     const read = this.readSettings()
     const snapshot = read.snapshots.get(provider)
     const adapter = this.adapterState(provider)
@@ -1069,7 +1232,7 @@ export class GptModels extends Service {
         })) ?? [],
       capabilities,
       contextWindows,
-      contextRevision: this.modelsRevision(read),
+      contextRevision: this.modelsRevision(read, provider),
       canConfigureUltrafastFallback: this.supportsManualUltrafast(
         provider,
         profile,
@@ -1121,29 +1284,66 @@ export class GptModels extends Service {
     provider: string,
     enabled: boolean,
     overwriteReasoning?: boolean,
+    expectedAddress?: ProviderAddress,
   ): Promise<void> {
+    this.assertCardAddress(provider, expectedAddress)
     const read = this.readSettings()
     this.profile(provider, read)
     const descriptor = read.rows.find((entry) => entry.ns === this.settingsNs)
     if (!descriptor) throw new Error('GPT plugin settings unavailable')
-    await this.ctx.settings.mutate(
-      this.settingsNs,
+    const assertCurrent = () => this.assertOwnership(provider, read)
+    await this.writeProviderSettings(
       [
         {
-          op: 'set',
           path: ['routes', provider],
           value: {
-            ...this.options.routes[provider],
+            ...read.routes[provider],
             enabled,
             refreshIntervalMs:
-              this.options.routes[provider]?.refreshIntervalMs ?? 1800000,
-            overridesJSON: this.options.routes[provider]?.overridesJSON ?? '{}',
+              read.routes[provider]?.refreshIntervalMs ?? 1800000,
+            overridesJSON: read.routes[provider]?.overridesJSON ?? '{}',
           },
         },
       ],
       descriptor.revision,
+      assertCurrent,
     )
-    if (enabled && overwriteReasoning) await this.refresh(provider, true)
+    if (enabled && overwriteReasoning) {
+      try {
+        assertCurrent()
+        await this.refresh(provider, true)
+      } catch (cause) {
+        throw new Error('自动适配已启用，思考等级未完成更新；请刷新核对', {
+          cause,
+        })
+      }
+    }
+  }
+
+  private async writeProviderSettings(
+    updates: Array<{ path: string[]; value: unknown }>,
+    revision: number | undefined,
+    assertCurrent: () => void,
+  ): Promise<void> {
+    const settings = this.ctx.settings as unknown as Parameters<
+      typeof installSettingsOverlay
+    >[0]
+    await settings.write!(
+      this.settingsNs,
+      (current) => {
+        assertCurrent()
+        for (const { path, value } of updates) {
+          const parent = path.slice(0, -1)
+          current = withProfile(current, parent, {
+            ...profileAt(current, parent),
+            [path.at(-1)!]: value,
+          })
+        }
+        return current
+      },
+      revision,
+      updates.map(({ path }) => path),
+    )
   }
 
   private modelProtocol(
@@ -1198,6 +1398,7 @@ export class GptModels extends Service {
   ): boolean {
     return (
       this.manualUltrafastConfigured(provider, read) &&
+      !read.manualUltrafastCleanup[provider] &&
       this.supportsManualUltrafast(provider, profile, read, modelId)
     )
   }
@@ -1230,8 +1431,14 @@ export class GptModels extends Service {
     provider: string,
     enabled: boolean,
     expectedRevision?: number,
+    expectedAddress?: ProviderAddress,
   ): Promise<void> {
+    this.assertCardAddress(provider, expectedAddress)
+    const captured = this.readSettings()
+    this.profile(provider, captured)
+    const assertCurrent = () => this.assertOwnership(provider, captured)
     await this.queueSpeedWrite(async () => {
+      assertCurrent()
       const read = this.readSettings()
       const { profile } = this.profile(provider, read)
       if (
@@ -1242,44 +1449,80 @@ export class GptModels extends Service {
       const descriptor = read.rows.find((entry) => entry.ns === this.settingsNs)
       if (!descriptor) throw new Error('GPT plugin settings unavailable')
       const revision = expectedRevision ?? descriptor.revision
-      // Discard dormant selections from older installs or an interrupted
-      // disable before opening the manual tier again.
-      if (
+      // Keep dormant selections inaccessible until cleanup is durable. The
+      // marker shares the native enable commit and survives cleanup failures.
+      const clearDormantSpeeds =
         enabled &&
-        !this.manualUltrafastConfigured(provider, read) &&
+        (!this.manualUltrafastConfigured(provider, read) ||
+          read.manualUltrafastCleanup[provider] === true) &&
         revision === descriptor.revision
-      )
-        await this.clearUltrafastFallbackSpeeds(provider)
-      await this.ctx.settings.mutate(
-        this.settingsNs,
+      await this.writeProviderSettings(
         [
+          { path: ['manualUltrafast', provider], value: enabled },
           {
-            op: 'set',
-            path: ['manualUltrafast', provider],
-            value: enabled,
+            path: ['manualUltrafastCleanup', provider],
+            value: clearDormantSpeeds,
           },
         ],
         revision,
+        assertCurrent,
       )
-      if (!enabled) {
-        this.manualSpeedEpochs.set(provider, Symbol())
-        for (const [key, result] of this.results) {
-          if (result.provider === provider && result.manualUltrafast)
-            this.results.delete(key)
+      if (clearDormantSpeeds) {
+        try {
+          assertCurrent()
+          await this.clearUltrafastFallbackSpeeds(provider, assertCurrent)
+          this.manualSpeedEpochs.set(provider, Symbol())
+          const assertCleanupCurrent = () => {
+            assertCurrent()
+            const current = this.readSettings()
+            if (
+              !this.manualUltrafastConfigured(provider, current) ||
+              !current.manualUltrafastCleanup[provider]
+            )
+              throw new Error('Ultrafast 设置已变更，请刷新后重试')
+          }
+          await this.writeProviderSettings(
+            [{ path: ['manualUltrafastCleanup', provider], value: false }],
+            this.readSettings().rows.find(
+              (entry) => entry.ns === this.settingsNs,
+            )?.revision,
+            assertCleanupCurrent,
+          )
+        } catch (cause) {
+          throw new Error('Ultrafast 回退已开启，偏好未完成清理；请刷新核对', {
+            cause,
+          })
         }
-        await this.clearUltrafastFallbackSpeeds(provider)
+      }
+      if (!enabled) {
+        try {
+          assertCurrent()
+          this.manualSpeedEpochs.set(provider, Symbol())
+          for (const [key, result] of this.results) {
+            if (result.provider === provider && result.manualUltrafast)
+              this.results.delete(key)
+          }
+          await this.clearUltrafastFallbackSpeeds(provider, assertCurrent)
+        } catch (cause) {
+          throw new Error('Ultrafast 回退已关闭，偏好未完成清理；请刷新核对', {
+            cause,
+          })
+        }
       }
     })
   }
 
-  private async clearUltrafastFallbackSpeeds(provider: string): Promise<void> {
+  private async clearUltrafastFallbackSpeeds(
+    provider: string,
+    assertCurrent: () => void,
+  ): Promise<void> {
     await this.persistSpeeds((next) => {
       for (const [key, tier] of next) {
         if (tier !== MANUAL_ULTRAFAST.id) continue
         const [, savedProvider] = JSON.parse(key) as [string, string, string]
         if (savedProvider === provider) next.delete(key)
       }
-    })
+    }, assertCurrent)
   }
 
   @Remote
@@ -1289,7 +1532,9 @@ export class GptModels extends Service {
     capabilityCatalogUrl: string,
     overridesJSON: string,
     expectedRevision?: number,
+    expectedAddress?: ProviderAddress,
   ): Promise<void> {
+    this.assertCardAddress(provider, expectedAddress)
     const read = this.readSettings()
     const { profile } = this.profile(provider, read)
     if (
@@ -1311,14 +1556,12 @@ export class GptModels extends Service {
     parseModelOverrides(overridesJSON)
     const descriptor = read.rows.find((entry) => entry.ns === this.settingsNs)
     if (!descriptor) throw new Error('GPT plugin settings unavailable')
-    await this.ctx.settings.mutate(
-      this.settingsNs,
+    await this.writeProviderSettings(
       [
         {
-          op: 'set',
           path: ['routes', provider],
           value: {
-            ...this.options.routes[provider],
+            ...read.routes[provider],
             enabled:
               this.routeOptions(provider, profile, read)?.enabled ?? false,
             refreshIntervalMs,
@@ -1328,11 +1571,17 @@ export class GptModels extends Service {
         },
       ],
       expectedRevision ?? descriptor.revision,
+      () => this.assertOwnership(provider, read),
     )
   }
 
   @Remote
-  async refresh(provider: string, overwriteReasoning?: boolean): Promise<void> {
+  async refresh(
+    provider: string,
+    overwriteReasoning?: boolean,
+    expectedAddress?: ProviderAddress,
+  ): Promise<void> {
+    this.assertCardAddress(provider, expectedAddress)
     const runner = this.runners.get(provider)
     if (!runner) throw new Error('Enable GPT adaptation first')
     const snapshot = await runner.refresh()
@@ -1427,7 +1676,11 @@ export class GptModels extends Service {
   }
 
   @Remote
-  async removeStale(provider: string): Promise<void> {
+  async removeStale(
+    provider: string,
+    expectedAddress?: ProviderAddress,
+  ): Promise<void> {
+    this.assertCardAddress(provider, expectedAddress)
     const runner = this.runners.get(provider)
     if (!runner) throw new Error('Enable GPT adaptation first')
     const snapshot = runner.current()
@@ -1460,7 +1713,7 @@ export class GptModels extends Service {
     assertCurrent()
     if (snapshot?.configKey !== syncConfigKey(config))
       throw new Error('configuration changed during cleanup; refresh first')
-    const { profile } = this.profile(provider, read)
+    const { address, profile } = this.profile(provider, read)
     const staleIdSet = new Set(staleIds)
     const nextModels = profile.models?.filter(
       (model) => !staleIdSet.has(model.id),
@@ -1473,16 +1726,17 @@ export class GptModels extends Service {
         typeof installSettingsOverlay
       >[0]
       await settings.write!(
-        'llm-pi-ai',
+        address.settingsNs,
         (current: any) => {
           assertCurrent()
-          current.providers ??= {}
-          current.providers[provider] ??= {}
-          current.providers[provider].models = models
-          return current
+          this.assertOwnership(provider, read)
+          return withProfile(current, address.settingsPath, {
+            ...profileAt(current, address.settingsPath),
+            models,
+          })
         },
-        this.modelsRevision(read),
-        [['providers', provider, 'models']],
+        this.modelsRevision(read, provider),
+        [[...address.settingsPath, 'models']],
       )
     }
     assertCurrent()
@@ -1542,8 +1796,12 @@ export class GptModels extends Service {
     },
     read = this.readSettings(),
   ): ContextWindowResolution {
-    const { descriptor, profile: storedProfile } = this.profile(provider, read)
-    const inherited = (descriptor.base as any)?.providers?.[provider]
+    const {
+      address,
+      descriptor,
+      profile: storedProfile,
+    } = this.profile(provider, read)
+    const inherited = profileAt(descriptor.base, address.settingsPath)
     const profile = profileOverride
       ? { ...inherited, ...profileOverride }
       : storedProfile
@@ -1554,7 +1812,7 @@ export class GptModels extends Service {
     const snapshot = read.snapshots.get(provider)
     const raw = this.upstreamModel(read, provider, modelId)
     const userProfile =
-      profileOverride ?? (descriptor.user as any)?.providers?.[provider]
+      profileOverride ?? profileAt(descriptor.user, address.settingsPath)
     // Drafts replace the user layer; absent fields fall back to the inherited
     // profile. Schema defaults alone do not express a provider override.
     const providerDefault =
@@ -1596,7 +1854,8 @@ export class GptModels extends Service {
       (entry: any) => entry.provider === provider && entry.model === model.id,
     )
     const headroom = policy?.headroomTokens ?? compaction?.headroomTokens ?? 0
-    const inherited = (read.descriptor?.base as any)?.providers?.[provider]
+    const { address, descriptor } = this.profile(provider, read)
+    const inherited = profileAt(descriptor.base, address.settingsPath)
     let defaultMaxTokens = read.outputDefaults.get(profile)
     if (defaultMaxTokens === undefined) {
       defaultMaxTokens = NativeConfig({
@@ -1623,16 +1882,31 @@ export class GptModels extends Service {
   }
 
   /** Public form revisions also cover changes to projected model capacities. */
-  private modelsRevision(read = this.readSettings()): number {
-    if (this.modelRevision) return this.modelRevision(read.rows)
-    const descriptor = read.descriptor
-    if (!descriptor) throw new Error('模型设置暂不可用')
-    return descriptor.revision
+  private modelsRevision(read: SettingsRead, provider: string): number {
+    if (this.modelRevision && this.configuredProfiles(read)[provider])
+      return this.modelRevision(read.rows, provider)
+    const address = read.providers.get(provider)
+    return (
+      read.rows.find((row) => row.ns === address?.settingsNs)?.revision ?? 0
+    )
   }
 
   settingsResolution(rows: any[]): SettingsResolution {
     const read = this.readSettings(rows)
     return {
+      addresses: [...read.providers.values()].filter(
+        (address) =>
+          this.adapterState(address.provider) === 'ready' &&
+          !!profileAt(
+            read.rows.find((row) => row.ns === address.settingsNs)?.value,
+            address.settingsPath,
+          ),
+      ),
+      owners: read.owners,
+      assertCurrent: (addresses) => {
+        for (const address of addresses)
+          this.assertOwnership(address.provider, read)
+      },
       resolve: (provider, model, profile) =>
         typeof model.id === 'string'
           ? this.capability(provider, model.id, model.name, profile, read)
@@ -1643,7 +1917,8 @@ export class GptModels extends Service {
         validate: (provider, model, profile) =>
           this.validateContextWindow(provider, model, profile, read),
         revision: () => this.contextWriteRevision(read),
-        saved: (edits, expected) => this.clearLegacyContext(edits, expected),
+        saved: (edits, expected, assertCurrent) =>
+          this.clearLegacyContext(edits, expected, assertCurrent),
       },
     }
   }
@@ -1651,9 +1926,11 @@ export class GptModels extends Service {
   /** Remove only legacy context fields after the matching native save commits. */
   async clearLegacyContext(
     edits: ContextWindowEdit[],
-    expected?: number,
+    expected: number | undefined,
+    assertCurrent: () => void,
   ): Promise<void> {
-    const operations: Array<{ op: 'set'; path: string[]; value: string }> = []
+    assertCurrent()
+    const operations: Array<{ path: string[]; value: string }> = []
     for (const provider of new Set(edits.map((edit) => edit.provider))) {
       const text = this.options.routes[provider]?.overridesJSON
       if (!text) continue
@@ -1668,13 +1945,12 @@ export class GptModels extends Service {
       }
       if (changed)
         operations.push({
-          op: 'set',
           path: ['routes', provider, 'overridesJSON'],
           value: JSON.stringify(overrides),
         })
     }
     if (operations.length)
-      await this.ctx.settings.mutate(this.settingsNs, operations, expected)
+      await this.writeProviderSettings(operations, expected, assertCurrent)
   }
 
   @Remote
@@ -1684,7 +1960,9 @@ export class GptModels extends Service {
     mode: ContextWindowMode,
     customTokens?: number,
     expectedRevision?: number,
+    expectedAddress?: ProviderAddress,
   ): Promise<void> {
+    this.assertCardAddress(provider, expectedAddress)
     const tokens = contextWindowTokens(mode, customTokens)
     const read = this.readSettings()
     const { profile } = this.profile(provider, read)
@@ -1698,7 +1976,7 @@ export class GptModels extends Service {
       provider,
       modelId,
       tokens,
-      expectedRevision ?? this.modelsRevision(read),
+      expectedRevision ?? this.modelsRevision(read, provider),
     )
     this.ctx.emit('llm/models-updated', provider)
   }
@@ -1734,16 +2012,22 @@ export class GptModels extends Service {
 
   private async persistSpeeds(
     change: (next: Map<string, SpeedSelection>) => void,
+    assertCurrent?: () => void,
   ): Promise<void> {
     await this.store.withLock('speeds', async () => {
       const saved = (await this.store.read('speeds', validSpeedCache)) ?? {}
+      assertCurrent?.()
       const next = new Map(Object.entries(saved))
       change(next)
       if (
         next.size !== Object.keys(saved).length ||
         [...next].some(([key, value]) => saved[key] !== value)
       ) {
-        await this.store.write('speeds', Object.fromEntries(next))
+        await this.store.write(
+          'speeds',
+          Object.fromEntries(next),
+          assertCurrent,
+        )
       }
       this.speeds = next
     })
@@ -1906,7 +2190,8 @@ export class GptModels extends Service {
     const manualEnabled =
       protocol === 'openai-responses' &&
       this.adapterState(provider) === 'ready' &&
-      this.manualUltrafastConfigured(provider, read)
+      this.manualUltrafastConfigured(provider, read) &&
+      !read.manualUltrafastCleanup[provider]
     if (!capabilities && !manualEnabled) return undefined
     // Outside GPT adaptation, the manual switch only forwards a selected tier.
     const tierOnly = !capabilities
@@ -1976,7 +2261,8 @@ export class GptModels extends Service {
         // Plain 'ultrafast' records are ambiguous: use them only as an
         // automatic choice, never as permission to send a manual tier.
         const manualPermissionCurrent =
-          manualEpoch === this.manualSpeedEpochs.get(provider)
+          manualEpoch === this.manualSpeedEpochs.get(provider) &&
+          !this.options.manualUltrafastCleanup?.[provider]
         const manualUltrafast =
           manualEnabled &&
           manualPermissionCurrent &&
@@ -2075,6 +2361,9 @@ export async function apply(
       get manualUltrafast() {
         return config.manualUltrafast.get()
       },
+      get manualUltrafastCleanup() {
+        return config.manualUltrafastCleanup.get()
+      },
     },
     ctx.fiber.entry?.options.id ?? name,
     (provider) => {
@@ -2105,15 +2394,13 @@ export async function apply(
         typeof model.id === 'string'
           ? service.capability(provider, model.id, model.name, profile)
           : undefined,
-      {
-        editableContext: (provider, model) =>
-          service.editableContextWindow(provider, model),
-        validate: (provider, model, profile) =>
-          service.validateContextWindow(provider, model, profile),
-        revision: () => service.contextWriteRevision(),
-        saved: (edits, revision) => service.clearLegacyContext(edits, revision),
-      },
+      undefined,
       (rows) => service.settingsResolution(rows),
+      (listener) =>
+        (ctx.on as (name: string, callback: () => void) => () => void)(
+          'app-boot/config-reload',
+          listener,
+        ),
     )
     service.contextWriter = dispose.setContextWindow
     service.modelRevision = dispose.modelRevision

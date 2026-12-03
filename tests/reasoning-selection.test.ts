@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createRequire } from 'node:module'
 import { Context, Service } from '@deepseek-ai/cordis'
+import { browserFactory } from './browser-factory-fixture.js'
 import { installReasoningSelection } from '../src/client/reasoning-selection.js'
 
 const model = (id: string, ...efforts: string[]) => ({
@@ -125,6 +127,158 @@ describe('reasoning effort on native model switches', () => {
       expect(get().directoryFor).not.toBeUndefined()
       await command.select(pick('a', 'medium'))
       expect(one.select).toHaveBeenLastCalledWith(pick('a', 'medium'))
+    } finally {
+      dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('preserves native parent and addressed-child dispatch and independent efforts', async () => {
+    const require = createRequire(import.meta.url)
+    const pkg = '@deepseek-ai/dsh-client-ui-model-selection'
+    const { version } = require(pkg + '/package.json')
+    const nativeEntry = require.resolve(pkg + '/client')
+    const nativeRequire = createRequire(nativeEntry)
+    const { ModelDirectoryResolver } = browserFactory(nativeEntry, (name) => {
+      if (name.startsWith('@deepseek-ai/dsh-client-ui-primitives')) return {}
+      if (name === '@deepseek-ai/dsh-client-store')
+        return {
+          createSnapshotStore(initial: object) {
+            let snapshot = initial
+            const listeners = new Set<() => void>()
+            const set = (next: object) => {
+              snapshot = next
+              for (const listener of listeners) listener()
+            }
+            return {
+              getSnapshot: () => snapshot,
+              subscribe(listener: () => void) {
+                listeners.add(listener)
+                return () => listeners.delete(listener)
+              },
+              set,
+              update(write: (draft: object) => void) {
+                const draft = { ...snapshot }
+                write(draft)
+                set(draft)
+              },
+            }
+          },
+        }
+      return nativeRequire(name)
+    })
+    const ctx = new Context()
+    const selection = (initial: ReturnType<typeof pick>) => {
+      let next = initial
+      const listeners = new Set<() => void>()
+      return {
+        getSnapshot: () => ({ next }),
+        subscribe: (listener: () => void) => {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        set: (value: typeof next) => {
+          next = value
+          for (const listener of listeners) listener()
+        },
+      }
+    }
+    const parentProjection = selection(pick('a', 'medium'))
+    const childProjection = selection(pick('a', 'high'))
+    const bindings = new Map(
+      [
+        ['parent', parentProjection],
+        ['child', childProjection],
+      ].map(([id, projection]) => [
+        id,
+        {
+          session: {
+            projections: { faceOf: () => projection },
+            getSnapshot: () => ({ blank: false }),
+          },
+        },
+      ]),
+    )
+    let childMode = 'continuable'
+    const parentSelect = vi.fn(
+      async ({
+        sessionId: _,
+        ...next
+      }: ReturnType<typeof pick> & { sessionId: string }) => {
+        parentProjection.set(next)
+        return { ok: true }
+      },
+    )
+    const childSelect = vi.fn(
+      async ({
+        childSessionId: _,
+        ...next
+      }: ReturnType<typeof pick> & { childSessionId: string }) => {
+        childProjection.set(next)
+        return { ok: true }
+      },
+    )
+    ctx.provide(
+      'sessions' as never,
+      {
+        scope: () => ctx,
+        binding: (id: string) => bindings.get(id),
+        subagentAddress: (id: string) =>
+          id === 'child'
+            ? {
+                parentSessionId: 'parent',
+                childSessionId: 'child',
+                mode: childMode,
+              }
+            : undefined,
+      } as never,
+    )
+    ctx.provide(
+      'remote' as never,
+      {
+        $on: () => () => {},
+        session: {
+          modelCatalog: async () => ({
+            ok: true,
+            value: { groups, failures: [], default: pick('a') },
+          }),
+          selectModel: parentSelect,
+        },
+        subagents: { selectModelByUser: childSelect },
+      } as never,
+    )
+    const resolver = new ModelDirectoryResolver(ctx)
+    const dispose = installReasoningSelection(resolver, isManaged)
+    try {
+      const parent = resolver.directoryFor('parent')
+      const child = resolver.directoryFor('child')
+      await parent.load()
+      await parent.select(pick('a', 'high'))
+      await parent.select(pick('b'))
+      expect(parentSelect).toHaveBeenLastCalledWith({
+        sessionId: 'parent',
+        ...pick('b', 'high'),
+      })
+      if (version === '0.2.3-alpha.3') {
+        await child.load()
+        await child.select(pick('a', 'medium'))
+        await child.select(pick('b'))
+        expect(childSelect).toHaveBeenLastCalledWith({
+          childSessionId: 'child',
+          ...pick('b', 'medium'),
+        })
+        await parent.select(pick('a'))
+        expect(parentSelect).toHaveBeenLastCalledWith({
+          sessionId: 'parent',
+          ...pick('a', 'high'),
+        })
+        childMode = 'one-shot'
+      }
+      const childCalls = childSelect.mock.calls.length
+      const parentCalls = parentSelect.mock.calls.length
+      await expect(child.select(pick('a'))).rejects.toThrow(/unavailable/)
+      expect(childSelect).toHaveBeenCalledTimes(childCalls)
+      expect(parentSelect).toHaveBeenCalledTimes(parentCalls)
     } finally {
       dispose()
       await ctx.fiber.dispose()

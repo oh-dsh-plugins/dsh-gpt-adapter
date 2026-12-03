@@ -69,6 +69,20 @@ export function nativeContextSettingsSource(
     ),
     'ProviderEditor',
   )
+  const layout = one(
+    nodes.filter(
+      (node) =>
+        ts.isVariableDeclaration(node) &&
+        node.name.getText(ast) === 'layout' &&
+        node.pos > editor.pos &&
+        node.end < editor.end &&
+        node.initializer &&
+        ['layoutOf(namespace.ns)', 'layoutOf(adapterNs)'].includes(
+          node.initializer.getText(ast),
+        ),
+    ),
+    'provider layout',
+  ).initializer
   const failure = one(
     nodes.filter(
       (node) =>
@@ -111,9 +125,78 @@ export function nativeContextSettingsSource(
   )
     label = label.parent
   if (!label) throw new Error('Unsupported native Models UI: capacity label')
+  const modelRow = one(
+    nodes.filter(
+      (node) =>
+        ts.isFunctionDeclaration(node) &&
+        node.name?.text === 'ModelRow' &&
+        node.pos < input.pos &&
+        node.end > input.end,
+    ),
+    'model row',
+  )
+  const modelList = one(
+    nodes.filter(
+      (node) =>
+        ts.isCallExpression(node) &&
+        node.arguments[0]?.getText(ast) === 'ModelListEditor' &&
+        node.pos > editor.pos &&
+        node.end < editor.end,
+    ),
+    'provider model list',
+  )
+  const probe = one(
+    nodes.filter(
+      (node) =>
+        ts.isVariableDeclaration(node) &&
+        node.name.getText(ast) === 'probe' &&
+        node.pos > editor.pos &&
+        node.end < editor.end,
+    ),
+    'provider probe',
+  )
+  const probeNs = one(
+    probe.initializer.properties.filter(
+      (node) =>
+        ts.isPropertyAssignment(node) &&
+        node.name.getText(ast) === 'settingsNs',
+    ),
+    'provider discovery namespace',
+  ).initializer
+  const layoutStatement = layout.parent.parent.parent.getStart(ast)
   const eligible =
-    'field === "contextWindow" && props.inputField === "input" && isGptModel(model)'
+    'gptPresetsEnabled && field === "contextWindow" && props.inputField === "input" && isGptModel(model)'
   const edits = [
+    {
+      start: layoutStatement,
+      end: layoutStatement,
+      text: 'const gptEditorAddress = useVerifiedProvider(props.provider, namespace.ns, settingsPath);\n',
+    },
+    {
+      start: layout.getStart(ast),
+      end: layout.end,
+      text: `(gptEditorAddress ? "pi-ai" : ${layout.getText(ast)})`,
+    },
+    {
+      start: probeNs.getStart(ast),
+      end: probeNs.end,
+      text: `gptEditorAddress?.discoveryNs ?? (${probeNs.getText(ast)})`,
+    },
+    {
+      start: modelList.getStart(ast),
+      end: modelList.getStart(ast),
+      text: '(0, react_jsx_runtime.jsx)(ProviderPresetScope, { enabled: !!gptEditorAddress, children: ',
+    },
+    {
+      start: modelList.end,
+      end: modelList.end,
+      text: '})',
+    },
+    {
+      start: modelRow.body.getStart(ast) + 1,
+      end: modelRow.body.getStart(ast) + 1,
+      text: 'const gptPresetsEnabled = useContextWindowPresets();',
+    },
     {
       start: failure.getStart(ast),
       end: failure.end,
@@ -186,6 +269,11 @@ export function nativeContextSettingsSource(
   ).initializer
   const settingsStyles = Object.fromEntries(
     styleNames.map((key) => {
+      if (
+        pkg.version === '0.2.3-alpha.3' &&
+        ['customized', 'customizedBody'].includes(key)
+      )
+        return [key, 'gpt-adapter-' + key]
       const property = one(
         styles.properties.filter(
           (node) =>

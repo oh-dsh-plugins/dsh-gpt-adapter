@@ -4,43 +4,23 @@ import { createRequire } from 'node:module'
 // Build-time aliases keep the shipped bundle independent of dev dependencies.
 export const compatibilityTargets = [
   {
-    version: '0.2.2-rc.1',
+    version: '0.2.3-alpha.3',
     adapter: '@deepseek-ai/dsh-llm-pi-ai',
     menu: '@deepseek-ai/dsh-client-ui-model-selection',
     settings: '@deepseek-ai/dsh-client-ui-settings-models',
-  },
-  {
-    version: '0.2.2-rc.2',
-    adapter: 'dsh-rc2-pi-ai',
-    menu: 'dsh-rc2-model-selection',
-    settings: 'dsh-rc2-model-settings',
-  },
-  {
-    version: '0.2.2-rc.3',
-    adapter: 'dsh-rc3-pi-ai',
-    menu: 'dsh-rc3-model-selection',
-    settings: 'dsh-rc3-model-settings',
-  },
-  {
-    version: '0.2.2-rc.4',
-    adapter: 'dsh-rc4-pi-ai',
-    menu: 'dsh-rc4-model-selection',
-    settings: 'dsh-rc4-model-settings',
-  },
-  {
-    version: '0.2.2-rc.5',
-    adapter: 'dsh-rc5-pi-ai',
-    menu: 'dsh-rc5-model-selection',
-    settings: 'dsh-rc5-model-settings',
-  },
-  {
-    version: '0.2.3-alpha.1',
-    adapter: 'dsh-alpha1-pi-ai',
-    menu: 'dsh-alpha1-model-selection',
-    settings: 'dsh-alpha1-model-settings',
     peers: {
-      '@deepseek-ai/cordis': '4.2.0-alpha.1',
-      '@deepseek-ai/schemastery': '3.20.0-alpha.1',
+      '@deepseek-ai/cordis': '4.2.0-alpha.2',
+      '@deepseek-ai/schemastery': '3.20.0-alpha.2',
+      '@deepseek-ai/cordis-plugin-timer': '1.3.0-alpha.2',
+      '@deepseek-ai/cordis-plugin-loader': '1.2.0-alpha.2',
+      '@deepseek-ai/cordis-plugin-include': '1.2.0-alpha.2',
+      '@deepseek-ai/cordis-plugin-group': '1.2.0-alpha.2',
+    },
+    react: {
+      react: '19.3.1',
+      'react-dom': '19.3.1',
+      '@types/react': '19.3.3',
+      '@types/react-dom': '19.3.0',
     },
   },
   {
@@ -48,26 +28,25 @@ export const compatibilityTargets = [
     adapter: 'dsh-alpha2-pi-ai',
     menu: 'dsh-alpha2-model-selection',
     settings: 'dsh-alpha2-model-settings',
-    node: '24.22.3',
-    nodeRange: '^24.22.3 || >=26.13.1',
     peers: {
       '@deepseek-ai/cordis': '4.2.0-alpha.1',
       '@deepseek-ai/schemastery': '3.20.0-alpha.1',
-      // Newer prereleases require a different Cordis peer. Keep the strict npm
-      // fixture on the same compatible peer graph as the verified Alpha.2 host.
+      // Do not float to newer prereleases with a different Cordis peer graph.
       '@deepseek-ai/cordis-plugin-timer': '1.3.0-alpha.1',
       '@deepseek-ai/cordis-plugin-loader': '1.2.0-alpha.1',
       '@deepseek-ai/cordis-plugin-include': '1.2.0-alpha.1',
       '@deepseek-ai/cordis-plugin-group': '1.2.0-alpha.1',
     },
+    react: {
+      react: '18.3.1',
+      'react-dom': '18.3.1',
+      '@types/react': '18.3.28',
+      '@types/react-dom': '18.3.7',
+    },
   },
 ].map((target) => ({
   node: '24.22.3',
-  nodeRange: '>=24.9.0',
-  peers: {
-    '@deepseek-ai/cordis': '4.1.0',
-    '@deepseek-ai/schemastery': '3.19.0',
-  },
+  nodeRange: '^24.22.3 || >=26.13.1',
   ...target,
 }))
 
@@ -103,13 +82,18 @@ export function compatibilityManifest(
   for (const name of Object.keys(devDependencies))
     if (name.startsWith('@deepseek-ai/dsh-'))
       devDependencies[name] = versions[0]
+  Object.assign(devDependencies, targets[0].peers, targets[0].react)
   for (const target of targets)
     for (const [key, name] of Object.entries(nativePackages))
       if (target[key] !== name)
         devDependencies[target[key]] = 'npm:' + name + '@' + target.version
   return {
     ...manifest,
-    engines: { ...manifest.engines, dsh: range },
+    engines: {
+      ...manifest.engines,
+      node: targets[0].nodeRange,
+      dsh: range,
+    },
     devDependencies,
     peerDependencies: Object.fromEntries(
       Object.entries(manifest.peerDependencies).map(([name, value]) => [

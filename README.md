@@ -22,14 +22,14 @@ Plugin UI text, context presets, configuration descriptions, and plugin-owned va
 
 ## Installation
 
-**Minimum version `DSH >=0.2.2-rc.1`.** The verified versions are listed below.
+**Supported hosts: DSH `0.2.3-alpha.3` and `0.2.3-alpha.2`, exactly.** Both require Node.js `^24.22.3 || >=26.13.1`.
 
-Version `0.2.25` supports DSH `0.2.2-rc.1` through `0.2.2-rc.5` with Node.js `>=24.9.0` and DSH `0.2.3-alpha.2` with Node.js `^24.22.3 || >=26.13.1`. DSH `0.2.3-alpha.1` requires the [isolated host setup](scripts/alpha1-host/README.md) to correct its published startup dependencies before installing the plugin.
+The current source uses Alpha.3 as its baseline and retains Alpha.2 compatibility in the same package. DSH `0.2.2-rc.*` and `0.2.3-alpha.1` are no longer supported by this source tree. Provider settings follow the native directory, including custom adapter IDs and Alpha.3 standalone provider rows. An ownership change requires reopening stale settings before saving.
 
 Install the npm package in your DSH web profile:
 
 ```sh
-dsh plugin --profile web add dsh-gpt-adapter@0.2.25
+dsh plugin --profile web add dsh-gpt-adapter@0.2.26
 ```
 
 Restart DSH after installing or upgrading. Replace `web` with your profile name when using a different profile.
@@ -42,7 +42,7 @@ cd dsh-gpt-adapter
 pnpm install --frozen-lockfile
 mkdir -p artifacts
 pnpm pack --pack-destination artifacts
-dsh plugin --profile web add ./artifacts/dsh-gpt-adapter-0.2.25.tgz
+dsh plugin --profile web add ./artifacts/dsh-gpt-adapter-0.2.26.tgz
 ```
 
 ## Using GPT models

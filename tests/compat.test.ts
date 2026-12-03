@@ -343,7 +343,12 @@ describe('built plugin and official transport integration', () => {
       const adapters = new Map<string, { adapter: LlmAdapter }>()
       ctx.provide('llm', {
         adapters,
-        listConfigurableProviders: () => [],
+        listConfigurableProviders: () =>
+          [...adapters.keys()].map((provider) => ({
+            provider,
+            settingsNs: 'llm-pi-ai',
+            settingsPath: ['providers', provider],
+          })),
         registerAdapter: (providers: string[], value: LlmAdapter) => {
           adapter = value
           for (const provider of providers)
@@ -406,18 +411,23 @@ describe('built plugin and official transport integration', () => {
         }),
       )
       const service = ctx.get('gptModels') as GptModels
-      if (!tierOnly) await service.refresh('fixture')
       expect(service.status('fixture').adapter).toBe('pending')
       expect(service.status('fixture').canConfigureUltrafastFallback).toBe(
         false,
       )
       native.apply(ctx, native.Config({ providers: { fixture: profile } }))
+      ctx.emit('llm/adapters-updated')
+      await Promise.resolve()
+      if (!tierOnly) await service.refresh('fixture')
       expect(adapter).toBeDefined()
       expect(service.status('fixture').canConfigureUltrafastFallback).toBe(true)
       adapters.set('fixture', { adapter: {} as LlmAdapter })
       expect(service.status('fixture').adapter).toBe('native')
       expect(service.modelStatus('fixture', modelId).enabled).toBe(false)
       adapters.set('fixture', { adapter: adapter! })
+      ctx.emit('llm/adapters-updated')
+      await Promise.resolve()
+      if (!tierOnly) await service.refresh('fixture')
       const sessionId = 'ultrafast-session' as SessionId
       const send = async () => {
         const call = await adapter!.prepareCall('fixture', modelId)
@@ -536,7 +546,12 @@ describe('built plugin and official transport integration', () => {
       const adapters = new Map<string, { adapter: LlmAdapter }>()
       ctx.provide('llm', {
         adapters,
-        listConfigurableProviders: () => [],
+        listConfigurableProviders: () =>
+          [...adapters.keys()].map((provider) => ({
+            provider,
+            settingsNs: 'llm-pi-ai',
+            settingsPath: ['providers', provider],
+          })),
         registerAdapter: (providers: string[], value: LlmAdapter) => {
           adapter = value
           for (const provider of providers)
@@ -590,12 +605,15 @@ describe('built plugin and official transport integration', () => {
       )
       await expect(
         service.setUltrafastFallback('anthropic', true),
-      ).rejects.toThrow('Ultrafast fallback is unavailable')
+      ).rejects.toThrow('Configure this provider in Settings → Models first')
       await expect(
         service.setSpeed(sessionId, 'anthropic', modelId, 'manual-ultrafast'),
       ).rejects.toThrow('This speed is unavailable')
       native.apply(ctx, native.Config({ providers: { anthropic: profile } }))
       expect(adapter).toBeDefined()
+      await expect(
+        service.setUltrafastFallback('anthropic', true),
+      ).rejects.toThrow('Ultrafast fallback is unavailable')
       const call = await adapter!.prepareCall('anthropic', modelId)
       const chunks = []
       for await (const chunk of call.stream({
@@ -672,7 +690,12 @@ describe('built plugin and official transport integration', () => {
     const adapters = new Map<string, { adapter: LlmAdapter }>()
     ctx.provide('llm', {
       adapters,
-      listConfigurableProviders: () => [],
+      listConfigurableProviders: () =>
+        [...adapters.keys()].map((provider) => ({
+          provider,
+          settingsNs: 'llm-pi-ai',
+          settingsPath: ['providers', provider],
+        })),
       registerAdapter: (routes: string[], adapter: LlmAdapter) => {
         for (const route of routes) adapters.set(route, { adapter })
         return Object.assign(() => {}, { replace() {} })
@@ -791,6 +814,12 @@ describe('built plugin and official transport integration', () => {
           },
         },
       }
+      const writeSettings = vi.fn(
+        async (
+          _ns: string,
+          _change: (current: typeof options) => typeof options,
+        ) => {},
+      )
       ctx.provide('settings', {
         configure: () => () => {},
         describe: () => [
@@ -802,6 +831,7 @@ describe('built plugin and official transport integration', () => {
           { ns: 'gpt-adapter', value: options, revision: 1 },
         ],
         mutate: vi.fn(async () => {}),
+        write: writeSettings,
       })
       ctx.provide('credentials', {
         resolve: async () => ({ value: 'fixture-key' }),
@@ -810,7 +840,12 @@ describe('built plugin and official transport integration', () => {
       const adapters = new Map<string, { adapter: LlmAdapter }>()
       ctx.provide('llm', {
         adapters,
-        listConfigurableProviders: () => [],
+        listConfigurableProviders: () =>
+          [...adapters.keys()].map((provider) => ({
+            provider,
+            settingsNs: 'llm-pi-ai',
+            settingsPath: ['providers', provider],
+          })),
         registerAdapter: (providers: string[], value: LlmAdapter) => {
           adapter = value
           for (const provider of providers)
@@ -875,11 +910,11 @@ describe('built plugin and official transport integration', () => {
       const plugin = await import('../lib/index.js')
       const liveOptions = Config(options)
       expect(Config.dict!.routes!.meta.volatile).toBe(true)
+      native.apply(ctx, native.Config({ providers: { fixture: profile } }))
       await plugin.apply(ctx, liveOptions)
       const service = ctx.get('gptModels') as GptModels
       await service.refresh('fixture')
       const sessionId = 'test-session' as SessionId
-      native.apply(ctx, native.Config({ providers: { fixture: profile } }))
       expect(adapter).toBeDefined()
       expect(service.reasoningManaged('fixture', 'gpt-custom')).toBe(true)
       expect(service.reasoningManaged('fixture', 'legacy-model')).toBe(false)
@@ -1213,11 +1248,9 @@ describe('built plugin and official transport integration', () => {
         expect((requests.at(-1)!.tools as any[])[0]).not.toHaveProperty(
           'strict',
         )
-      vi.mocked(ctx.settings.mutate).mockImplementation(async (ns, ops) => {
+      writeSettings.mockImplementation(async (ns, change) => {
         expect(ns).toBe('gpt-adapter')
-        const operation = ops[0]!
-        if (operation.op !== 'set') throw new Error('Expected route update')
-        Object.assign(options.routes, { fixture: operation.value })
+        Object.assign(options, change(options))
         liveOptions.routes = Config(options).routes
         ctx.emit('settings/document-updated', ns as SettingsNamespace, 2)
       })

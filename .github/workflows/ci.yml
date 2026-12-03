@@ -26,7 +26,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: 24.22.3
       - name: Derive the compatibility matrix
         id: matrix
         run: node scripts/compat-matrix.mjs >> "$GITHUB_OUTPUT"
@@ -49,7 +49,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: 24.22.3
           cache: pnpm
 
       - name: Install dependencies
@@ -123,7 +123,11 @@ jobs:
       - name: Verify the official DSH CLI and model settings
         env:
           DSH_VERSION: ${{ matrix.dsh.version }}
-        run: node scripts/test-host-compat.mjs "$DSH_VERSION" .generated/candidate/*.tgz
+        run: |
+          node scripts/test-host-compat.mjs "$DSH_VERSION" .generated/candidate/*.tgz
+          if [ "$DSH_VERSION" = '0.2.3-alpha.3' ]; then
+            node scripts/test-host-compat.mjs "$DSH_VERSION" .generated/candidate/*.tgz llm-pi-ai
+          fi
 
       - name: Type-check and exercise the candidate with the selected runtime
         env:

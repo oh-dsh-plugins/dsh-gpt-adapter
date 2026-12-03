@@ -22,14 +22,14 @@
 
 ## 安装
 
-**最低版本 `DSH >=0.2.2-rc.1`。** 已验证的版本如下。
+**支持的宿主仅为 DSH `0.2.3-alpha.3` 和 `0.2.3-alpha.2`。** 两者均要求 Node.js `^24.22.3 || >=26.13.1`。
 
-`0.2.25` 支持 DSH `0.2.2-rc.1` 至 `0.2.2-rc.5`（Node.js `>=24.9.0`），以及 DSH `0.2.3-alpha.2`（Node.js `^24.22.3 || >=26.13.1`）。使用 DSH `0.2.3-alpha.1` 时，请先按 [Alpha.1 隔离安装说明](scripts/alpha1-host/README.md) 修正宿主依赖，再安装插件。
+当前源码以 Alpha.3 为基线，同一安装包兼容 Alpha.2，不再支持 DSH `0.2.2-rc.*` 和 `0.2.3-alpha.1`。提供商设置跟随原生目录，可使用自定义适配器 ID，以及 Alpha.3 的独立提供商配置。配置归属变化后，旧设置页需要重新打开再保存。
 
 在 DSH 的 `web` 配置档（profile）中安装 npm 包：
 
 ```sh
-dsh plugin --profile web add dsh-gpt-adapter@0.2.25
+dsh plugin --profile web add dsh-gpt-adapter@0.2.26
 ```
 
 安装或升级后重启 DSH。使用其他配置档时，将 `web` 替换为对应名称。
@@ -42,7 +42,7 @@ cd dsh-gpt-adapter
 pnpm install --frozen-lockfile
 mkdir -p artifacts
 pnpm pack --pack-destination artifacts
-dsh plugin --profile web add ./artifacts/dsh-gpt-adapter-0.2.25.tgz
+dsh plugin --profile web add ./artifacts/dsh-gpt-adapter-0.2.26.tgz
 ```
 
 ## 使用 GPT 模型
