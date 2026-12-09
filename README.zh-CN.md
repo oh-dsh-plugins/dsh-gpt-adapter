@@ -22,14 +22,14 @@
 
 ## 安装
 
-**支持的宿主仅为 DSH `0.2.3-alpha.3` 和 `0.2.3-alpha.2`。** 两者均要求 Node.js `^24.22.3 || >=26.13.1`。
+**当前源码支持 DSH `0.2.3-alpha.4`、`0.2.3-alpha.3` 和 `0.2.3-alpha.2`。** 三者均要求 Node.js `^24.22.3 || >=26.13.1`。
 
-当前源码以 Alpha.3 为基线，同一安装包兼容 Alpha.2，不再支持 DSH `0.2.2-rc.*` 和 `0.2.3-alpha.1`。提供商设置跟随原生目录，可使用自定义适配器 ID，以及 Alpha.3 的独立提供商配置。配置归属变化后，旧设置页需要重新打开再保存。
+构建以 Alpha.4 为开发基线，同一个安装包也可在 Alpha.3 和 Alpha.2 上运行。提供商设置跟随原生目录，支持自定义适配器 ID，以及 Alpha.3 和 Alpha.4 的独立提供商配置。配置归属变化后，旧设置页需要重新打开再保存。
 
-在 DSH 的 `web` 配置档（profile）中安装 npm 包：
+使用以下命令将 `0.2.27` 安装到 DSH 的 `web` 配置档（profile）。
 
 ```sh
-dsh plugin --profile web add dsh-gpt-adapter@0.2.26
+dsh plugin --profile web add dsh-gpt-adapter@0.2.27
 ```
 
 安装或升级后重启 DSH。使用其他配置档时，将 `web` 替换为对应名称。
@@ -42,7 +42,7 @@ cd dsh-gpt-adapter
 pnpm install --frozen-lockfile
 mkdir -p artifacts
 pnpm pack --pack-destination artifacts
-dsh plugin --profile web add ./artifacts/dsh-gpt-adapter-0.2.26.tgz
+dsh plugin --profile web add ./artifacts/dsh-gpt-adapter-0.2.27.tgz
 ```
 
 ## 使用 GPT 模型

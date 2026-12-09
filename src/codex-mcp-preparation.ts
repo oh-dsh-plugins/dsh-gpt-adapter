@@ -30,7 +30,18 @@ export function installMcpPreparation(
   }
 }
 
-/** Alpha.3 captures tools before its public pre-step event. Keep that ordering. */
+const reviewedAgentLoops = new Map([
+  [
+    '0.2.3-alpha.3',
+    '84b6ac512740d02017ca87bee00e15902f6b2759b4e9c6370c71f0af5a9ee241',
+  ],
+  [
+    '0.2.3-alpha.4',
+    '5c1ba7c50977f2fa1a3e0ff0774472d3d0433386f28e14c75d1e61a7a2d69d91',
+  ],
+])
+
+/** Prepare before the tool snapshot, which precedes the public pre-step event. */
 function installAgentPreparation(
   context: any,
   prepare: (agent: any, signal?: AbortSignal) => Promise<void>,
@@ -40,10 +51,7 @@ function installAgentPreparation(
   const hash = createHash('sha256')
     .update(readFileSync(require.resolve('@deepseek-ai/dsh-agent-loop')))
     .digest('hex')
-  if (
-    pkg.version !== '0.2.3-alpha.3' ||
-    hash !== '84b6ac512740d02017ca87bee00e15902f6b2759b4e9c6370c71f0af5a9ee241'
-  )
+  if (hash !== reviewedAgentLoops.get(pkg.version))
     throw new Error(
       'The installed DSH agent loop differs from the verified build',
     )

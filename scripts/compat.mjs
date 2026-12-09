@@ -4,10 +4,31 @@ import { createRequire } from 'node:module'
 // Build-time aliases keep the shipped bundle independent of dev dependencies.
 export const compatibilityTargets = [
   {
-    version: '0.2.3-alpha.3',
+    version: '0.2.3-alpha.4',
     adapter: '@deepseek-ai/dsh-llm-pi-ai',
     menu: '@deepseek-ai/dsh-client-ui-model-selection',
     settings: '@deepseek-ai/dsh-client-ui-settings-models',
+    fixturePackages: ['@deepseek-ai/dsh-session-data-persisted'],
+    peers: {
+      '@deepseek-ai/cordis': '4.2.0-alpha.3',
+      '@deepseek-ai/schemastery': '3.20.0-alpha.3',
+      '@deepseek-ai/cordis-plugin-timer': '1.3.0-alpha.3',
+      '@deepseek-ai/cordis-plugin-loader': '1.2.0-alpha.3',
+      '@deepseek-ai/cordis-plugin-include': '1.2.0-alpha.3',
+      '@deepseek-ai/cordis-plugin-group': '1.2.0-alpha.3',
+    },
+    react: {
+      react: '19.3.1',
+      'react-dom': '19.3.1',
+      '@types/react': '19.3.3',
+      '@types/react-dom': '19.3.0',
+    },
+  },
+  {
+    version: '0.2.3-alpha.3',
+    adapter: 'dsh-alpha3-pi-ai',
+    menu: 'dsh-alpha3-model-selection',
+    settings: 'dsh-alpha3-model-settings',
     peers: {
       '@deepseek-ai/cordis': '4.2.0-alpha.2',
       '@deepseek-ai/schemastery': '3.20.0-alpha.2',
@@ -56,6 +77,11 @@ export const supportedDshVersions = compatibilityTargets.map(
 
 export const supportedDshRange = supportedDshVersions.join(' || ')
 
+// These packages are available only in the corresponding test composition.
+export const fixturePackageNames = new Set(
+  compatibilityTargets.flatMap((target) => target.fixturePackages ?? []),
+)
+
 export const nativePackages = {
   adapter: '@deepseek-ai/dsh-llm-pi-ai',
   menu: '@deepseek-ai/dsh-client-ui-model-selection',
@@ -76,13 +102,15 @@ export function compatibilityManifest(
   const range = versions.join(' || ')
   const devDependencies = Object.fromEntries(
     Object.entries(manifest.devDependencies).filter(
-      ([name]) => !name.startsWith('dsh-'),
+      ([name]) => !name.startsWith('dsh-') && !fixturePackageNames.has(name),
     ),
   )
   for (const name of Object.keys(devDependencies))
     if (name.startsWith('@deepseek-ai/dsh-'))
       devDependencies[name] = versions[0]
   Object.assign(devDependencies, targets[0].peers, targets[0].react)
+  for (const name of targets[0].fixturePackages ?? [])
+    devDependencies[name] = versions[0]
   for (const target of targets)
     for (const [key, name] of Object.entries(nativePackages))
       if (target[key] !== name)

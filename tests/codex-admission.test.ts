@@ -12,22 +12,47 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { installCodexCompatibility } from '../src/codex.js'
 import { installCodexInstructions } from '../src/codex-instructions.js'
 
-it('refreshes Codex instructions on a real tool continuation without additional messages', async () => {
+async function installAgentServices(ctx: Context) {
   const require = createRequire(import.meta.url)
   const native = createRequire(require.resolve('@deepseek-ai/dsh-agent-loop'))
+  const load = (resolve: NodeJS.Require['resolve'], name: string) =>
+    import(pathToFileURL(resolve(name)).href)
+  const usesSessionData =
+    require('@deepseek-ai/dsh-agent-loop/package.json').version ===
+    '0.2.3-alpha.4'
   const [
     { default: Agents },
     { default: Sessions },
-    { default: SystemPrompt },
     { default: Projections },
+    { default: SystemPrompt },
   ] = await Promise.all(
     [
       '@deepseek-ai/dsh-agent',
-      '@deepseek-ai/dsh-session',
-      '@deepseek-ai/dsh-system-prompt',
+      usesSessionData
+        ? '@deepseek-ai/dsh-session-store'
+        : '@deepseek-ai/dsh-session',
       '@deepseek-ai/dsh-session-projection',
-    ].map((name) => import(pathToFileURL(native.resolve(name)).href)),
+      '@deepseek-ai/dsh-system-prompt',
+    ].map((name) => load(native.resolve, name)),
   )
+  await ctx.plugin(Sessions)
+  if (usesSessionData) {
+    const { default: SessionData } = await load(
+      require.resolve,
+      '@deepseek-ai/dsh-session-data-persisted',
+    )
+    // Without a persistence plugin the real provider keeps the fixture in memory.
+    await ctx.plugin(SessionData)
+  }
+  await ctx.plugin(Agents)
+  await ctx.plugin(Projections)
+  await ctx.plugin(SystemPrompt, {
+    includeHarnessIdentity: false,
+    includeRuntimeContext: false,
+  })
+}
+
+it('refreshes Codex instructions on a real tool continuation without additional messages', async () => {
   const ctx = new Context()
   const requests: any[] = []
   const cwd = '/__dsh_instruction_fixture__/project'
@@ -59,13 +84,7 @@ it('refreshes Codex instructions on a real tool continuation without additional 
         },
       }),
     } as any)
-    await ctx.plugin(Sessions)
-    await ctx.plugin(Agents)
-    await ctx.plugin(Projections)
-    await ctx.plugin(SystemPrompt, {
-      includeHarnessIdentity: false,
-      includeRuntimeContext: false,
-    })
+    await installAgentServices(ctx)
     await ctx.plugin(ToolsService)
     await installToolRoot(ctx, async () => {
       version = 'VERSION_TWO'
@@ -131,23 +150,6 @@ it('refreshes Codex instructions on a real tool continuation without additional 
 it.runIf('setRoot' in ToolsService.prototype)(
   'executes a real stdio MCP through AgentLoop, reconnects after idle, and removes its tools on disable',
   async () => {
-    const require = createRequire(import.meta.url)
-    const native = createRequire(require.resolve('@deepseek-ai/dsh-agent-loop'))
-    const load = (name: string) =>
-      import(pathToFileURL(native.resolve(name)).href)
-    const [
-      { default: Agents },
-      { default: Sessions },
-      { default: SystemPrompt },
-      { default: Projections },
-    ] = await Promise.all(
-      [
-        '@deepseek-ai/dsh-agent',
-        '@deepseek-ai/dsh-session',
-        '@deepseek-ai/dsh-system-prompt',
-        '@deepseek-ai/dsh-session-projection',
-      ].map(load),
-    )
     const home = await mkdtemp(join(tmpdir(), 'dsh-codex-admission-'))
     const ctx = new Context()
     let runtime: ReturnType<typeof installCodexCompatibility> | undefined
@@ -217,13 +219,7 @@ for await (const line of createInterface({ input: process.stdin })) {
           },
         }),
       } as any)
-      await ctx.plugin(Sessions)
-      await ctx.plugin(Agents)
-      await ctx.plugin(Projections)
-      await ctx.plugin(SystemPrompt, {
-        includeHarnessIdentity: false,
-        includeRuntimeContext: false,
-      })
+      await installAgentServices(ctx)
       await ctx.plugin(ToolsService)
       await installToolRoot(ctx)
       ctx.provide('fs', {
