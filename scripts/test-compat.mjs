@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import {
   compatibilityTargets,
+  fixturePackageNames,
   sourceAliases,
   supportedDshVersions,
 } from './compat.mjs'
@@ -55,8 +56,11 @@ for (const version of versions) {
       ...target.react,
     }
     for (const name of sourceAliases) delete dependencies[name]
+    for (const name of fixturePackageNames) delete dependencies[name]
     for (const name of Object.keys(dependencies))
       if (name.startsWith('@deepseek-ai/dsh-')) dependencies[name] = version
+    for (const name of target.fixturePackages ?? [])
+      dependencies[name] = version
     if (archive)
       await run('tar', ['-xzf', archive, '--strip-components=1'], fixture)
     const builtManifest = archive
@@ -75,16 +79,13 @@ for (const version of versions) {
     )
     for (const name of [
       'src',
-      'scripts',
       'tests',
-      'lib',
-      'dist',
       '.github',
       'tsconfig.json',
       'vitest.config.ts',
-      'cordis.patch.yml',
+      // Keep the shipped files intact when testing a packed candidate.
+      ...(archive ? [] : ['scripts', 'lib', 'dist', 'cordis.patch.yml']),
     ]) {
-      if (archive && (name === 'lib' || name === 'dist')) continue
       await cp(join(root, name), join(fixture, name), { recursive: true })
     }
     await run(
@@ -95,7 +96,7 @@ for (const version of versions) {
         '--no-audit',
         '--no-fund',
         '--package-lock=false',
-        '--registry=https://registry.npmjs.org/',
+        `--registry=${process.env.npm_config_registry ?? 'https://registry.npmjs.org/'}`,
       ],
       fixture,
     )

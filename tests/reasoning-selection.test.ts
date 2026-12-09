@@ -233,17 +233,19 @@ describe('reasoning effort on native model switches', () => {
             : undefined,
       } as never,
     )
+    const modelCatalog = async () => ({
+      ok: true,
+      value: { groups, failures: [], default: pick('a') },
+    })
     ctx.provide(
       'remote' as never,
       {
         $on: () => () => {},
         session: {
-          modelCatalog: async () => ({
-            ok: true,
-            value: { groups, failures: [], default: pick('a') },
-          }),
+          modelCatalog,
           selectModel: parentSelect,
         },
+        models: { catalog: modelCatalog },
         subagents: { selectModelByUser: childSelect },
       } as never,
     )
@@ -259,7 +261,7 @@ describe('reasoning effort on native model switches', () => {
         sessionId: 'parent',
         ...pick('b', 'high'),
       })
-      if (version === '0.2.3-alpha.3') {
+      if (version !== '0.2.3-alpha.2') {
         await child.load()
         await child.select(pick('a', 'medium'))
         await child.select(pick('b'))

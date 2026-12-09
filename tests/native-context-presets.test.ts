@@ -545,8 +545,8 @@ describe.each(packages)('native context presets (%s)', (packageName) => {
     await f.open(1)
     await f.open(2)
     await f.type('750.')
-    if (adapted.version === '0.2.3-alpha.3') {
-      // Alpha.3 permits dragging only folded rows; the native editor canonicalizes text on fold.
+    if (adapted.version !== '0.2.3-alpha.2') {
+      // The newer native editor permits dragging only folded rows and canonicalizes text on fold.
       for (const position of [1, 2]) await f.open(position)
       const rows = f.container.querySelectorAll('[data-row-key]')
       const dataTransfer = { effectAllowed: '', dropEffect: '', setData() {} }

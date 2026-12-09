@@ -125,7 +125,7 @@ jobs:
           DSH_VERSION: ${{ matrix.dsh.version }}
         run: |
           node scripts/test-host-compat.mjs "$DSH_VERSION" .generated/candidate/*.tgz
-          if [ "$DSH_VERSION" = '0.2.3-alpha.3' ]; then
+          if [ "$DSH_VERSION" != '0.2.3-alpha.2' ]; then
             node scripts/test-host-compat.mjs "$DSH_VERSION" .generated/candidate/*.tgz llm-pi-ai
           fi
 

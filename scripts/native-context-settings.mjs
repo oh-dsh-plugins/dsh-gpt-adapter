@@ -270,7 +270,7 @@ export function nativeContextSettingsSource(
   const settingsStyles = Object.fromEntries(
     styleNames.map((key) => {
       if (
-        pkg.version === '0.2.3-alpha.3' &&
+        pkg.version !== '0.2.3-alpha.2' &&
         ['customized', 'customizedBody'].includes(key)
       )
         return [key, 'gpt-adapter-' + key]

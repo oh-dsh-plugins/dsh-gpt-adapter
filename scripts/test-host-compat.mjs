@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -16,8 +17,11 @@ import { createServer } from 'node:http'
 import assert from 'node:assert/strict'
 import { chromium } from 'playwright-core'
 import { supportedDshVersions } from './compat.mjs'
+import { waitForHostReady } from './host-compat-readiness.mjs'
 
 const [version, archivePath, adapterId = 'compat-pi'] = process.argv.slice(2)
+const hasProviderRows = version !== '0.2.3-alpha.2'
+const isAlpha4 = version === '0.2.3-alpha.4'
 assert.ok(['compat-pi', 'llm-pi-ai'].includes(adapterId))
 if (!supportedDshVersions.includes(version) || !archivePath)
   throw new Error(
@@ -31,7 +35,10 @@ const env = {
   DSH_HOME: join(fixture, 'profile'),
   DSH_AGENTS_HOME: join(fixture, 'agents'),
   npm_config_cache: process.env.npm_config_cache ?? join(fixture, 'npm-cache'),
+  npm_config_registry:
+    process.env.npm_config_registry ?? 'https://registry.npmjs.org/',
   DSH_GPT_GATEWAY_TEST_KEY: 'fixture-only-not-a-real-credential',
+  NODE_OPTIONS: '--experimental-import-meta-resolve',
 }
 const run = (command, args, cwd = fixture) => {
   const result = spawnSync(command, args, {
@@ -138,7 +145,7 @@ async function verifyModels(url, invoke) {
       .getByRole('button', { name: 'Sync now', exact: true })
       .waitFor({ state: 'visible' })
     assert.equal(await automatic.getAttribute('aria-checked'), 'true')
-    if (version === '0.2.3-alpha.3') {
+    if (hasProviderRows) {
       await gatewayProvider
         .getByRole('button', { name: /^Edit gateway-fixture$/i })
         .click()
@@ -174,7 +181,7 @@ async function verifyModels(url, invoke) {
     })
     const openEditor = async () => {
       await panel.getByRole('button', { name: /^Edit openai$/i }).click()
-      if (version === '0.2.3-alpha.3') {
+      if (hasProviderRows) {
         const toggle = panel.getByRole('button', {
           name: 'Advanced settings',
           exact: true,
@@ -340,14 +347,100 @@ let host
 let exited
 let output = ''
 let modelRequests = 0
-const upstream = createServer((request, response) => {
-  if (request.url !== '/v1/models') {
+const wireRequests = []
+const upstream = createServer(async (request, response) => {
+  if (request.url === '/v1/models') {
+    modelRequests++
+    response.setHeader('content-type', 'application/json')
+    response.end(JSON.stringify({ data: [{ id: 'gpt-5.4' }] }))
+    return
+  }
+  if (!['/v1/responses', '/v1/chat/completions'].includes(request.url)) {
     response.writeHead(404).end()
     return
   }
-  modelRequests++
-  response.setHeader('content-type', 'application/json')
-  response.end(JSON.stringify({ data: [{ id: 'gpt-5.4' }] }))
+  let body = ''
+  for await (const chunk of request) body += chunk
+  let payload
+  try {
+    payload = JSON.parse(body)
+  } catch {
+    response.writeHead(400).end()
+    return
+  }
+  wireRequests.push({ path: request.url, payload })
+  response.writeHead(200, { 'content-type': 'text/event-stream' })
+  const send = (event) => response.write(`data: ${JSON.stringify(event)}\n\n`)
+  if (request.url === '/v1/responses') {
+    const part = { type: 'output_text', text: 'OK', annotations: [] }
+    const message = {
+      id: 'msg_1',
+      type: 'message',
+      role: 'assistant',
+      status: 'completed',
+      content: [part],
+    }
+    const completion = {
+      id: 'resp_1',
+      status: 'completed',
+      model: payload.model,
+      service_tier: 'priority',
+      output: [message],
+    }
+    send({ type: 'response.created', response: { ...completion, output: [] } })
+    send({
+      type: 'response.output_item.added',
+      output_index: 0,
+      item: { ...message, content: [] },
+    })
+    send({
+      type: 'response.content_part.added',
+      output_index: 0,
+      content_index: 0,
+      part: { ...part, text: '' },
+    })
+    send({
+      type: 'response.output_text.delta',
+      output_index: 0,
+      content_index: 0,
+      delta: 'OK',
+    })
+    send({ type: 'response.output_item.done', output_index: 0, item: message })
+    send({ type: 'response.completed', response: completion })
+    response.end()
+    return
+  }
+  const continuing = payload.messages.some(({ role }) => role === 'tool')
+  const delta = continuing
+    ? { role: 'assistant', content: 'OK' }
+    : {
+        role: 'assistant',
+        tool_calls: [
+          {
+            index: 0,
+            id: 'call_fixture',
+            type: 'function',
+            function: { name: 'fixture', arguments: '{}' },
+          },
+        ],
+      }
+  const chunk = {
+    id: 'chat_1',
+    object: 'chat.completion.chunk',
+    model: payload.model,
+  }
+  send({ ...chunk, choices: [{ index: 0, delta, finish_reason: null }] })
+  send({
+    ...chunk,
+    choices: [
+      {
+        index: 0,
+        delta: {},
+        finish_reason: continuing ? 'stop' : 'tool_calls',
+      },
+    ],
+  })
+  response.end('data: [DONE]\n\n')
 })
 try {
   upstream.listen(0, '127.0.0.1')
@@ -360,7 +453,7 @@ try {
     '--no-audit',
     '--no-fund',
     '--save-exact',
-    '--registry=https://registry.npmjs.org/',
+    `--registry=${env.npm_config_registry}`,
     `@deepseek-ai/dsh@${version}`,
   ])
   const dsh = join(hostRoot, 'node_modules', '.bin', 'dsh')
@@ -371,6 +464,7 @@ try {
     'web',
     'add',
     archive,
+    `--registry=${env.npm_config_registry}`,
     '--store-dir',
     join(fixture, 'store'),
   ])
@@ -386,12 +480,22 @@ try {
   const persisted = parse(source) ?? []
   assert.ok(Array.isArray(persisted))
   await mkdir(codexHome)
+  const chatProfile = () => ({
+    api: 'openai-completions',
+    baseURL: upstreamUrl,
+    apiKeyEnv: 'DSH_GPT_GATEWAY_TEST_KEY',
+    models: [{ id: 'gpt-5.4', reasoningEfforts: { high: 'high' } }],
+  })
   const updates = [
     {
       id: 'gpt-adapter',
       config: {
         routes: {
-          'gateway-fixture': { enabled: false },
+          'gateway-fixture': { enabled: true },
+          'completions-fixture': { enabled: true },
+          ...(isAlpha4
+            ? { 'completions-default-fixture': { enabled: true } }
+            : {}),
           openai: { enabled: true },
         },
         codexCompatibility: { enabled: true, codexHome },
@@ -417,6 +521,13 @@ try {
               },
             ],
           },
+          'completions-fixture': {
+            ...chatProfile(),
+            compat: {
+              supportsDeveloperRole: true,
+              ...(isAlpha4 ? { requiresToolsWithToolHistory: true } : {}),
+            },
+          },
         },
       },
     },
@@ -426,6 +537,11 @@ try {
   const nativeUpdate = updates.find((entry) => entry.id === 'llm-pi-ai')
   const nativeConfig = nativeUpdate.config
   nativeConfig.providers.openai = { api: 'openai-responses', models: [] }
+  const legacyOverride = { 'gpt-5.5': { name: 'Legacy Codex model' } }
+  if (isAlpha4) {
+    nativeConfig.providers['openai-codex'] = { modelOverrides: legacyOverride }
+    nativeConfig.providers['completions-default-fixture'] = chatProfile()
+  }
   const additions = []
   if (adapterId !== 'llm-pi-ai') {
     nativeUpdate.disabled = true
@@ -436,7 +552,7 @@ try {
       config: nativeConfig,
     })
   }
-  if (version === '0.2.3-alpha.3') {
+  if (hasProviderRows) {
     const profile = nativeConfig.providers['gateway-fixture']
     delete nativeConfig.providers['gateway-fixture']
     additions.push({
@@ -445,7 +561,13 @@ try {
       config: { provider: 'gateway-fixture', ...profile },
     })
   }
-  if (additions.length) persisted.push({ insert: additions })
+  const wireFixture = join(env.DSH_HOME, 'profiles', 'web', 'host-wire.mjs')
+  await copyFile(
+    new URL('../tests/fixtures/host-wire.mjs', import.meta.url),
+    wireFixture,
+  )
+  additions.push({ name: wireFixture, id: 'host-wire-fixture' })
+  persisted.push({ insert: additions })
   // Writable profile settings are required here: command-line --patch overlays
   // deliberately prohibit the same configuration writes the UI exercises.
   for (const update of updates) {
@@ -467,35 +589,50 @@ try {
       { cwd: fixture, env, stdio: ['ignore', 'pipe', 'pipe'] },
     )
     exited = once(host, 'exit')
-    const nextUrl = await new Promise((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error('DSH web did not announce a URL')),
-        45000,
-      )
-      const capture = (chunk) => {
-        output = (output + chunk).slice(-16000)
-        const found = output.match(/dsh web:.*?(http:\/\/[^\s]+)/)
-        if (found) {
-          clearTimeout(timer)
-          resolve(new URL(found[1]))
-        }
-      }
-      host.stdout.on('data', capture)
-      host.stderr.on('data', capture)
-      host.once('exit', (code) => {
-        clearTimeout(timer)
-        reject(new Error(`DSH web exited with ${code}`))
-      })
-      host.once('error', (error) => {
-        clearTimeout(timer)
-        reject(error)
-      })
-    })
-    if (nextUrl.hostname !== '127.0.0.1')
+    const capture = (chunk) => (output = (output + chunk).slice(-16000))
+    host.stdout.on('data', capture)
+    host.stderr.on('data', capture)
+    const result = await waitForHostReady(host)
+    if (result.url.hostname !== '127.0.0.1')
       throw new Error('Expected a loopback DSH listener')
-    return nextUrl
+    return result
   }
-  let url = await startHost()
+  const { url: initialUrl, wire } = await startHost()
+  let url = initialUrl
+  const { plugin: pluginSdk, native: nativeSdk, diagnostic } = wire
+  assert.deepEqual(pluginSdk, nativeSdk)
+  console.log(
+    `pi-ai: plugin ${pluginSdk.version} (${pluginSdk.url}), native ${nativeSdk.version} (${nativeSdk.url})`,
+  )
+  assert.deepEqual(
+    wireRequests.map(({ path }) => path),
+    ['/v1/responses', ...Array(isAlpha4 ? 4 : 2).fill('/v1/chat/completions')],
+  )
+  const [responses, chat, continued, defaultChat, defaultContinued] =
+    wireRequests.map(({ payload }) => payload)
+  assert.equal(responses.reasoning?.effort, 'high')
+  assert.equal(responses.service_tier, 'priority')
+  assert.equal(responses.tools[0].strict, false)
+  const verifyChat = (first, followup, systemRole) => {
+    assert.equal(first.tools[0].function.name, 'fixture')
+    for (const request of [first, followup]) {
+      assert.equal(request.messages[0].role, systemRole)
+      assert.equal(request.reasoning_effort, 'high')
+    }
+    assert.ok(
+      followup.messages.some(
+        ({ role, tool_call_id }) =>
+          role === 'tool' && tool_call_id === 'call_fixture',
+      ),
+    )
+  }
+  verifyChat(chat, continued, 'developer')
+  if (isAlpha4) {
+    assert.deepEqual(continued.tools, [])
+    verifyChat(defaultChat, defaultContinued, 'system')
+    assert.equal(Object.hasOwn(defaultContinued, 'tools'), false)
+    assert.match(diagnostic, /gpt-5\.5/)
+  }
   const login = await fetch(url, {
     redirect: 'manual',
     signal: AbortSignal.timeout(10000),
@@ -540,10 +677,9 @@ try {
   )
   assert.deepEqual(address, {
     provider,
-    settingsNs:
-      version === '0.2.3-alpha.3' ? 'fixture-provider-row' : adapterId,
-    settingsPath: version === '0.2.3-alpha.3' ? [] : ['providers', provider],
-    ...(version === '0.2.3-alpha.3' ? { discoveryNs: adapterId } : {}),
+    settingsNs: hasProviderRows ? 'fixture-provider-row' : adapterId,
+    settingsPath: hasProviderRows ? [] : ['providers', provider],
+    ...(hasProviderRows ? { discoveryNs: adapterId } : {}),
   })
   assert.deepEqual(
     (await invoke('providerAddresses')).find(
@@ -603,7 +739,8 @@ try {
   const browserResult = await verifyModels(url, invoke)
   host.kill('SIGTERM')
   await exited
-  url = await startHost()
+  const restarted = await startHost()
+  url = restarted.url
   const restartLogin = await fetch(url, {
     redirect: 'manual',
     signal: AbortSignal.timeout(10000),
@@ -614,6 +751,18 @@ try {
   const restored = await invoke('status', { provider: 'openai' })
   assert.equal(restored.contextWindows['gpt-5.4'].mode, '516k')
   assert.equal(restored.contextWindows['gpt-5.4'].effectiveTokens, 516000)
+  if (isAlpha4) {
+    const rows = parse(await readFile(patch, 'utf8'))
+    const adapter =
+      rows.find(({ id }) => id === adapterId) ??
+      rows
+        .flatMap(({ insert }) => insert ?? [])
+        .find(({ id }) => id === adapterId)
+    assert.deepEqual(
+      adapter.config.providers['openai-codex'].modelOverrides,
+      legacyOverride,
+    )
+  }
   console.log(
     `DSH ${version} (${adapterId}): verified actual provider addressing, SRC refresh/configure, browser sync/enable, presets across host restart, ${browserResult}`,
   )
