@@ -25,7 +25,7 @@ const archive =
   versions[0] === '--archive'
     ? await realpath(versions.splice(0, 2)[1])
     : undefined
-if (!versions.length) versions.push(...supportedDshVersions.slice(1))
+if (!versions.length) versions.push(...supportedDshVersions)
 for (const version of versions)
   if (!supportedDshVersions.includes(version))
     throw new Error('Unsupported compatibility test runtime: ' + version)
@@ -45,15 +45,18 @@ await mkdir(join(root, '.generated'), { recursive: true })
 for (const version of versions) {
   const fixture = await mkdtemp(join(root, '.generated', 'compat-'))
   try {
-    console.log(`Testing the existing build with DSH ${version}`)
     const target = compatibilityTargets.find(
       (target) => target.version === version,
+    )
+    console.log(
+      `Testing the existing build with DSH ${version}, pi-ai ${target.piAi}`,
     )
     const dependencies = {
       ...manifest.dependencies,
       ...manifest.devDependencies,
       ...target.peers,
       ...target.react,
+      '@earendil-works/pi-ai': target.piAi,
     }
     for (const name of sourceAliases) delete dependencies[name]
     for (const name of fixturePackageNames) delete dependencies[name]
@@ -97,6 +100,24 @@ for (const version of versions) {
         '--no-fund',
         '--package-lock=false',
         `--registry=${process.env.npm_config_registry ?? 'https://registry.npmjs.org/'}`,
+      ],
+      fixture,
+    )
+    await run(
+      process.execPath,
+      [
+        '--experimental-import-meta-resolve',
+        '--input-type=module',
+        '-e',
+        `
+      import assert from 'node:assert/strict'
+      import { readFileSync } from 'node:fs'
+      const sdk = from => import.meta.resolve('@earendil-works/pi-ai/providers/all', import.meta.resolve(from))
+      const url = sdk('dsh-gpt-adapter')
+      assert.equal(url, sdk('@deepseek-ai/dsh-llm-pi-ai'))
+      assert.equal(JSON.parse(readFileSync(new URL('../../package.json', url), 'utf8')).version, process.argv[1])
+    `,
+        target.piAi,
       ],
       fixture,
     )

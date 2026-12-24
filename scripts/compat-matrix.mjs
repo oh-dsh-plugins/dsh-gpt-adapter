@@ -4,6 +4,9 @@ import { compatibilityTargets } from './compat.mjs'
 console.log(
   'dsh=' +
     JSON.stringify(
-      compatibilityTargets.map(({ version, node }) => ({ version, node })),
+      compatibilityTargets.map(({ version, node }) => ({
+        version,
+        node,
+      })),
     ),
 )

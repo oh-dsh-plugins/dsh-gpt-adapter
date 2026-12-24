@@ -30,14 +30,15 @@ export function installMcpPreparation(
   }
 }
 
+const rcLoop =
+  '0fd3fdba8bc06c1b88e364495b93ee19809f6ea55eb9d00ab52268b2dc3c14d0'
 const reviewedAgentLoops = new Map([
+  ['0.3.0-rc.3', rcLoop],
+  ['0.3.0-rc.4', rcLoop],
+  ['0.3.0-rc.5', rcLoop],
   [
-    '0.2.3-alpha.3',
-    '84b6ac512740d02017ca87bee00e15902f6b2759b4e9c6370c71f0af5a9ee241',
-  ],
-  [
-    '0.2.3-alpha.4',
-    '5c1ba7c50977f2fa1a3e0ff0774472d3d0433386f28e14c75d1e61a7a2d69d91',
+    '0.4.0-alpha.1',
+    '4b558910f6f59a3549054dbcaf3575807cd256bb6d2884a8bd17be96442feb3e',
   ],
 ])
 
@@ -101,3 +102,5 @@ function installAgentPreparation(
     restorers.clear()
   }
 }
+
+export const reviewedAgentVersions = [...reviewedAgentLoops.keys()]

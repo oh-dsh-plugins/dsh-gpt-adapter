@@ -4,7 +4,13 @@ import { PassThrough } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import { expect, it } from 'vitest'
 
-const { waitForHostReady } = await import(
+const {
+  waitForHostReady,
+  stopHost,
+  finishFixture,
+  redactHostLog,
+  hasUpgradeHistory,
+} = await import(
   pathToFileURL(resolve('scripts/host-compat-readiness.mjs')).href
 )
 
@@ -13,6 +19,27 @@ const host = () =>
     stdout: new PassThrough(),
     stderr: new PassThrough(),
   })
+
+it('reports a forced shutdown even when the child is reaped', async () => {
+  const signals: string[] = []
+  let finish!: (value: unknown) => void
+  const exited = new Promise((resolve) => {
+    finish = resolve
+  })
+  await expect(
+    stopHost(
+      {
+        kill(signal: string) {
+          signals.push(signal)
+          if (signal === 'SIGKILL') finish([null, signal])
+        },
+      },
+      exited,
+      5,
+    ),
+  ).rejects.toThrow('forced SIGKILL')
+  expect(signals).toEqual(['SIGTERM', 'SIGKILL'])
+})
 
 it('waits for full readiness lines on each pipe', async () => {
   const child = host()
@@ -49,4 +76,55 @@ it('rejects malformed readiness output through the promise', async () => {
   await expect(ready).rejects.toThrow('Invalid DSH readiness output')
   expect(child.stdout.listenerCount('data')).toBe(0)
   expect(child.stderr.listenerCount('data')).toBe(0)
+})
+
+it('keeps the original failure and still runs every cleanup', async () => {
+  const primary = new Error('browser failed')
+  const shutdown = new Error('shutdown failed')
+  let closed = false
+  await expect(
+    finishFixture(
+      primary,
+      async () => {
+        throw shutdown
+      },
+      async () => {
+        closed = true
+      },
+    ),
+  ).rejects.toMatchObject({ errors: [primary, shutdown] })
+  expect(closed).toBe(true)
+  await expect(
+    finishFixture(undefined, async () => {
+      throw shutdown
+    }),
+  ).rejects.toBe(shutdown)
+})
+
+it('requires both user turns and the intervening assistant reply in order', () => {
+  const before = {
+    role: 'user',
+    content: [{ type: 'input_text', text: 'upgrade-before' }],
+  }
+  const reply = {
+    role: 'assistant',
+    content: [{ type: 'output_text', text: 'Reply upgrade-before' }],
+  }
+  const after = { role: 'user', content: 'upgrade-after' }
+  expect(hasUpgradeHistory([before, reply, after])).toBe(true)
+  for (const input of [
+    [reply, after],
+    [before, after],
+    [before, after, reply],
+    [{ ...before, role: 'assistant' }, reply, after],
+  ])
+    expect(hasUpgradeHistory(input)).toBe(false)
+})
+it('redacts repeated fixture keys and login URLs in host diagnostics', () => {
+  expect(
+    redactHostLog('key1 https://localhost/login?token=secret key2 key1', [
+      'key1',
+      'key2',
+    ]),
+  ).toBe('<key> <url> <key> <key>')
 })

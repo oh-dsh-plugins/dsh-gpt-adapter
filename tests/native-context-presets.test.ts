@@ -545,34 +545,23 @@ describe.each(packages)('native context presets (%s)', (packageName) => {
     await f.open(1)
     await f.open(2)
     await f.type('750.')
-    if (adapted.version !== '0.2.3-alpha.2') {
-      // The newer native editor permits dragging only folded rows and canonicalizes text on fold.
-      for (const position of [1, 2]) await f.open(position)
-      const rows = f.container.querySelectorAll('[data-row-key]')
-      const dataTransfer = { effectAllowed: '', dropEffect: '', setData() {} }
-      const drag = async (row: Element, type: string) =>
-        act(async () => {
-          const event = new Event(type, { bubbles: true, cancelable: true })
-          Object.defineProperties(event, {
-            dataTransfer: { value: dataTransfer },
-            clientY: { value: 1 },
-          })
-          row.dispatchEvent(event)
+    // The newer native editor permits dragging only folded rows and canonicalizes text on fold.
+    for (const position of [1, 2]) await f.open(position)
+    const rows = f.container.querySelectorAll('[data-row-key]')
+    const dataTransfer = { effectAllowed: '', dropEffect: '', setData() {} }
+    const drag = async (row: Element, type: string) =>
+      act(async () => {
+        const event = new Event(type, { bubbles: true, cancelable: true })
+        Object.defineProperties(event, {
+          dataTransfer: { value: dataTransfer },
+          clientY: { value: 1 },
         })
-      await drag(rows[0]!, 'dragstart')
-      await drag(rows[1]!, 'dragover')
-      await drag(rows[1]!, 'drop')
-      await f.open(2)
-    } else {
-      await act(async () => {
-        f.container
-          .querySelector('[aria-label="reorderModel 1"]')!
-          .dispatchEvent(
-            new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }),
-          )
+        row.dispatchEvent(event)
       })
-      expect(f.custom(2)!.value).toBe('750.')
-    }
+    await drag(rows[0]!, 'dragstart')
+    await drag(rows[1]!, 'dragover')
+    await drag(rows[1]!, 'drop')
+    await f.open(2)
     expect(f.draft()[1].id).toBe('gpt-first')
     expect(f.draft()[1].contextWindow).toBeNaN()
     await f.type('750K', 2)

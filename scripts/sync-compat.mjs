@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { format, resolveConfig } from 'prettier'
 import { parse, stringify } from 'yaml'
-import { compatibilityManifest, supportedDshVersions } from './compat.mjs'
+import { compatibilityManifest } from './compat.mjs'
 
 const check = process.argv.includes('--check')
 const root = new URL('../', import.meta.url)
@@ -14,21 +14,14 @@ const manifest = compatibilityManifest(
 const policy = parse(
   await readFile(new URL('pnpm-workspace.yaml', root), 'utf8'),
 )
-const buildPackages = [
-  '@deepseek-ai/dsh-brand',
-  '@deepseek-ai/dsh-client-ui-model-selection',
-  '@deepseek-ai/dsh-client-ui-settings-models',
-  '@deepseek-ai/dsh-llm-pi-ai',
-  '@deepseek-ai/dsh-util-values',
-]
-policy.minimumReleaseAgeExclude = [
-  ...(policy.minimumReleaseAgeExclude ?? []).filter(
-    (entry) => !buildPackages.some((name) => entry.startsWith(name + '@')),
-  ),
-  ...supportedDshVersions
-    .slice(1)
-    .flatMap((version) => buildPackages.map((name) => name + '@' + version)),
-]
+// Do not carry temporary DSH release-age exceptions into future builds.
+if (policy.minimumReleaseAgeExclude) {
+  policy.minimumReleaseAgeExclude = policy.minimumReleaseAgeExclude.filter(
+    (entry) => !entry.startsWith('@deepseek-ai/dsh-'),
+  )
+  if (!policy.minimumReleaseAgeExclude.length)
+    delete policy.minimumReleaseAgeExclude
+}
 const derived = [
   ['package.json', JSON.stringify(manifest)],
   [

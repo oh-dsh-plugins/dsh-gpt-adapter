@@ -10,8 +10,8 @@ import { createRequire } from 'node:module'
 // Published @deepseek-ai/dsh-llm lib/index.js for the supported host releases.
 // These are independent of the Pi AI adapter fingerprints.
 const reviewed = new Set([
-  '12f852f21227ccd1fdff34d7bbb88a689a3a6cb513507449cc64fbb1b49848ac', // alpha.3
-  'cb0a38d1c75221538df88b7abc6f8d5f9d1cd1c456a20321c72a1a68b3428ea2', // alpha.2
+  '12f852f21227ccd1fdff34d7bbb88a689a3a6cb513507449cc64fbb1b49848ac', // 0.3 RC.3–5
+  '254e537f6d35bbe2d412215fa0ed3ea6e54f32742b6ec12dacb0c690c39de0fd', // 0.4 alpha.1
 ])
 
 type Info = LlmResolvedModelInfo

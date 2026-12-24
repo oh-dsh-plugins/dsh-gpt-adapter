@@ -17,9 +17,6 @@ async function installAgentServices(ctx: Context) {
   const native = createRequire(require.resolve('@deepseek-ai/dsh-agent-loop'))
   const load = (resolve: NodeJS.Require['resolve'], name: string) =>
     import(pathToFileURL(resolve(name)).href)
-  const usesSessionData =
-    require('@deepseek-ai/dsh-agent-loop/package.json').version ===
-    '0.2.3-alpha.4'
   const [
     { default: Agents },
     { default: Sessions },
@@ -28,22 +25,18 @@ async function installAgentServices(ctx: Context) {
   ] = await Promise.all(
     [
       '@deepseek-ai/dsh-agent',
-      usesSessionData
-        ? '@deepseek-ai/dsh-session-store'
-        : '@deepseek-ai/dsh-session',
+      '@deepseek-ai/dsh-session-store',
       '@deepseek-ai/dsh-session-projection',
       '@deepseek-ai/dsh-system-prompt',
     ].map((name) => load(native.resolve, name)),
   )
   await ctx.plugin(Sessions)
-  if (usesSessionData) {
-    const { default: SessionData } = await load(
-      require.resolve,
-      '@deepseek-ai/dsh-session-data-persisted',
-    )
-    // Without a persistence plugin the real provider keeps the fixture in memory.
-    await ctx.plugin(SessionData)
-  }
+  const { default: SessionData } = await load(
+    require.resolve,
+    '@deepseek-ai/dsh-session-data-persisted',
+  )
+  // Without a persistence plugin the real provider keeps the fixture in memory.
+  await ctx.plugin(SessionData)
   await ctx.plugin(Agents)
   await ctx.plugin(Projections)
   await ctx.plugin(SystemPrompt, {

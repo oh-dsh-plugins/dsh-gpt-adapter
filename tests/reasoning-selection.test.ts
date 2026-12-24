@@ -261,21 +261,19 @@ describe('reasoning effort on native model switches', () => {
         sessionId: 'parent',
         ...pick('b', 'high'),
       })
-      if (version !== '0.2.3-alpha.2') {
-        await child.load()
-        await child.select(pick('a', 'medium'))
-        await child.select(pick('b'))
-        expect(childSelect).toHaveBeenLastCalledWith({
-          childSessionId: 'child',
-          ...pick('b', 'medium'),
-        })
-        await parent.select(pick('a'))
-        expect(parentSelect).toHaveBeenLastCalledWith({
-          sessionId: 'parent',
-          ...pick('a', 'high'),
-        })
-        childMode = 'one-shot'
-      }
+      await child.load()
+      await child.select(pick('a', 'medium'))
+      await child.select(pick('b'))
+      expect(childSelect).toHaveBeenLastCalledWith({
+        childSessionId: 'child',
+        ...pick('b', 'medium'),
+      })
+      await parent.select(pick('a'))
+      expect(parentSelect).toHaveBeenLastCalledWith({
+        sessionId: 'parent',
+        ...pick('a', 'high'),
+      })
+      childMode = 'one-shot'
       const childCalls = childSelect.mock.calls.length
       const parentCalls = parentSelect.mock.calls.length
       await expect(child.select(pick('a'))).rejects.toThrow(/unavailable/)

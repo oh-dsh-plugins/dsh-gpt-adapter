@@ -22,27 +22,31 @@
 
 ## 安装
 
-**当前源码支持 DSH `0.2.3-alpha.4`、`0.2.3-alpha.3` 和 `0.2.3-alpha.2`。** 三者均要求 Node.js `^24.22.3 || >=26.13.1`。
+**插件 `0.3.0` 仅支持以下 DSH 版本。** [查看发布说明](releases/v0.3.0.md)
 
-构建以 Alpha.4 为开发基线，同一个安装包也可在 Alpha.3 和 Alpha.2 上运行。提供商设置跟随原生目录，支持自定义适配器 ID，以及 Alpha.3 和 Alpha.4 的独立提供商配置。配置归属变化后，旧设置页需要重新打开再保存。
+- DSH 0.3：`0.3.0-rc.3`、`0.3.0-rc.4`、`0.3.0-rc.5`
+- DSH 0.4：`0.4.0-alpha.1`
+- Node.js：`^24.22.3 || >=26.13.1`
 
-使用以下命令将 `0.2.27` 安装到 DSH 的 `web` 配置档（profile）。
+请先运行 `dsh --version`。插件版本号不是 DSH 版本号；未列出的版本（包括后续正式版）需要单独验证。**仍在使用 DSH 0.2.x？** 请保留当前兼容的插件，不要直接升级插件或开启版本豁免。先升级 DSH 至上述版本之一，再安装本版。重启后核对提供商、模型、思考等级和上下文设置。
+
+构建以 RC.3 为开发基线。在 RC.3 中使用 Codex MCP 工具请选择标准模式，内置聊天模式仅提供网页搜索和抓取工具。提供商设置跟随原生目录，支持自定义适配器 ID和独立提供商配置。配置归属变化后，旧设置页需要重新打开再保存。
+
+发布到 npm 后，使用以下命令安装：
 
 ```sh
-dsh plugin --profile web add dsh-gpt-adapter@0.2.27
+dsh plugin --profile web add dsh-gpt-adapter@0.3.0
 ```
 
 安装或升级后重启 DSH。使用其他配置档时，将 `web` 替换为对应名称。
 
-如需从源码安装本地构建，还需要 pnpm：
+本地安装：已有压缩包可直接执行最后一条命令（替换为实际路径）。从源码构建请在本版源码根目录使用 pnpm 10.26.0：
 
 ```sh
-git clone https://github.com/oh-dsh-plugins/dsh-gpt-adapter.git
-cd dsh-gpt-adapter
 pnpm install --frozen-lockfile
 mkdir -p artifacts
 pnpm pack --pack-destination artifacts
-dsh plugin --profile web add ./artifacts/dsh-gpt-adapter-0.2.27.tgz
+dsh plugin --profile web add ./artifacts/dsh-gpt-adapter-0.3.0.tgz
 ```
 
 ## 使用 GPT 模型
