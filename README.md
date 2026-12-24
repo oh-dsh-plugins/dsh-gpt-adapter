@@ -22,27 +22,31 @@ Plugin UI text, context presets, configuration descriptions, and plugin-owned va
 
 ## Installation
 
-**This source supports DSH `0.2.3-alpha.4`, `0.2.3-alpha.3`, and `0.2.3-alpha.2`.** All three require Node.js `^24.22.3 || >=26.13.1`.
+**Plugin `0.3.0` supports only the DSH builds below.** [Release notes](releases/v0.3.0.md)
 
-The build uses Alpha.4 as its development baseline. The same package also runs on Alpha.3 and Alpha.2. Provider settings follow the native directory, including custom adapter IDs and standalone provider rows on Alpha.3 and Alpha.4. An ownership change requires reopening stale settings before saving.
+- DSH 0.3: `0.3.0-rc.3`, `0.3.0-rc.4`, `0.3.0-rc.5`
+- DSH 0.4: `0.4.0-alpha.1`
+- Node.js: `^24.22.3 || >=26.13.1`
 
-Install `0.2.27` in your DSH web profile with the command below.
+Run `dsh --version` first. Plugin and DSH versions are independent. Unlisted builds, including future stable releases, require separate verification. **Still on DSH 0.2.x?** Keep your compatible plugin without bypassing version checks. Upgrade DSH to a listed build before installing this version. After restarting, check your provider, model, reasoning effort and context window.
+
+The build uses RC.3 as its development baseline. Use Standard mode for Codex MCP tools on RC.3. The built-in Chat preset limits tools to web search and fetch. Provider settings follow the native directory, including custom adapter IDs and standalone provider rows. An ownership change requires reopening stale settings before saving.
+
+Once the package is available on npm, install it with:
 
 ```sh
-dsh plugin --profile web add dsh-gpt-adapter@0.2.27
+dsh plugin --profile web add dsh-gpt-adapter@0.3.0
 ```
 
 Restart DSH after installing or upgrading. Replace `web` with your profile name when using a different profile.
 
-To install a local build from source, you also need pnpm:
+Local installation: if you already have the archive, run only the last command with its actual path. To build from source, use pnpm 10.26.0 at the root of this version’s checkout:
 
 ```sh
-git clone https://github.com/oh-dsh-plugins/dsh-gpt-adapter.git
-cd dsh-gpt-adapter
 pnpm install --frozen-lockfile
 mkdir -p artifacts
 pnpm pack --pack-destination artifacts
-dsh plugin --profile web add ./artifacts/dsh-gpt-adapter-0.2.27.tgz
+dsh plugin --profile web add ./artifacts/dsh-gpt-adapter-0.3.0.tgz
 ```
 
 ## Using GPT models

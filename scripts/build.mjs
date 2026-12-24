@@ -2,6 +2,7 @@ import { build } from 'esbuild'
 import { mkdir, writeFile, rm } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import {
+  developmentBaseline,
   compatibilitySource,
   compatibilityTargets,
   menuSource,
@@ -142,7 +143,7 @@ await build({
           contents: `
             const styles = ${JSON.stringify(settingsStyles)};
             export const panelCss = '.gpt-adapter-customized {border: 1px solid var(--border-color); border-radius: 8px; margin-top: 12px;} .gpt-adapter-customized > summary {padding: 10px 12px; cursor: pointer;} .gpt-adapter-customizedBody {padding: 0 12px 12px;}';
-            export default styles[window.__DSH_BOOT__?.release?.version] ?? styles[${JSON.stringify(compatibilityTargets[0].version)}];
+            export default styles[window.__DSH_BOOT__?.release?.version] ?? styles[${JSON.stringify(developmentBaseline)}];
           `,
           loader: 'js',
         }))

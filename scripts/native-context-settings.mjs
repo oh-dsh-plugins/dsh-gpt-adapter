@@ -88,8 +88,9 @@ export function nativeContextSettingsSource(
       (node) =>
         ts.isPropertyAssignment(node) &&
         node.name.getText(ast) === 'children' &&
-        ts.isIdentifier(node.initializer) &&
-        node.initializer.text === 'failure' &&
+        ['failure', 'failure.message'].includes(
+          node.initializer.getText(ast),
+        ) &&
         node.pos > editor.pos &&
         node.end < editor.end,
     ),
@@ -200,7 +201,7 @@ export function nativeContextSettingsSource(
     {
       start: failure.getStart(ast),
       end: failure.end,
-      text: '(0, react_jsx_runtime.jsx)(OwnedErrorMessage, {message: failure})',
+      text: `(0, react_jsx_runtime.jsx)(OwnedErrorMessage, {message: ${failure.getText(ast)}})`,
     },
     {
       start: input.getStart(ast),
@@ -269,10 +270,7 @@ export function nativeContextSettingsSource(
   ).initializer
   const settingsStyles = Object.fromEntries(
     styleNames.map((key) => {
-      if (
-        pkg.version !== '0.2.3-alpha.2' &&
-        ['customized', 'customizedBody'].includes(key)
-      )
+      if (['customized', 'customizedBody'].includes(key))
         return [key, 'gpt-adapter-' + key]
       const property = one(
         styles.properties.filter(

@@ -2,74 +2,56 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 
 // Build-time aliases keep the shipped bundle independent of dev dependencies.
+export const developmentBaseline = '0.3.0-rc.3'
+const rc = {
+  piAi: '1.9.0',
+  peers: {
+    '@deepseek-ai/cordis': '4.2.1',
+    '@deepseek-ai/schemastery': '3.20.1',
+    '@deepseek-ai/cordis-plugin-timer': '1.3.1',
+    '@deepseek-ai/cordis-plugin-loader': '1.2.1',
+    '@deepseek-ai/cordis-plugin-include': '1.2.1',
+    '@deepseek-ai/cordis-plugin-group': '1.2.1',
+  },
+}
 export const compatibilityTargets = [
+  ...[developmentBaseline, '0.3.0-rc.4', '0.3.0-rc.5'].map((version) => ({
+    version,
+    ...rc,
+  })),
   {
-    version: '0.2.3-alpha.4',
-    adapter: '@deepseek-ai/dsh-llm-pi-ai',
-    menu: '@deepseek-ai/dsh-client-ui-model-selection',
-    settings: '@deepseek-ai/dsh-client-ui-settings-models',
+    version: '0.4.0-alpha.1',
+    piAi: '1.11.0',
+    peers: {
+      '@deepseek-ai/cordis': '4.2.2-alpha.3',
+      '@deepseek-ai/schemastery': '3.20.2-alpha.3',
+      '@deepseek-ai/cordis-plugin-timer': '1.3.2-alpha.3',
+      '@deepseek-ai/cordis-plugin-loader': '1.2.2-alpha.3',
+      '@deepseek-ai/cordis-plugin-include': '1.2.2-alpha.3',
+      '@deepseek-ai/cordis-plugin-group': '1.2.2-alpha.3',
+    },
+  },
+].map((target) => {
+  const prefix =
+    target.version === developmentBaseline
+      ? '@deepseek-ai/dsh-'
+      : `dsh-${target.version}-`
+  return {
+    ...target,
+    adapter: prefix + 'llm-pi-ai',
+    menu: prefix + 'client-ui-model-selection',
+    settings: prefix + 'client-ui-settings-models',
+    node: '24.22.3',
+    nodeRange: '^24.22.3 || >=26.13.1',
     fixturePackages: ['@deepseek-ai/dsh-session-data-persisted'],
-    peers: {
-      '@deepseek-ai/cordis': '4.2.0-alpha.3',
-      '@deepseek-ai/schemastery': '3.20.0-alpha.3',
-      '@deepseek-ai/cordis-plugin-timer': '1.3.0-alpha.3',
-      '@deepseek-ai/cordis-plugin-loader': '1.2.0-alpha.3',
-      '@deepseek-ai/cordis-plugin-include': '1.2.0-alpha.3',
-      '@deepseek-ai/cordis-plugin-group': '1.2.0-alpha.3',
-    },
     react: {
       react: '19.3.1',
       'react-dom': '19.3.1',
       '@types/react': '19.3.3',
       '@types/react-dom': '19.3.0',
     },
-  },
-  {
-    version: '0.2.3-alpha.3',
-    adapter: 'dsh-alpha3-pi-ai',
-    menu: 'dsh-alpha3-model-selection',
-    settings: 'dsh-alpha3-model-settings',
-    peers: {
-      '@deepseek-ai/cordis': '4.2.0-alpha.2',
-      '@deepseek-ai/schemastery': '3.20.0-alpha.2',
-      '@deepseek-ai/cordis-plugin-timer': '1.3.0-alpha.2',
-      '@deepseek-ai/cordis-plugin-loader': '1.2.0-alpha.2',
-      '@deepseek-ai/cordis-plugin-include': '1.2.0-alpha.2',
-      '@deepseek-ai/cordis-plugin-group': '1.2.0-alpha.2',
-    },
-    react: {
-      react: '19.3.1',
-      'react-dom': '19.3.1',
-      '@types/react': '19.3.3',
-      '@types/react-dom': '19.3.0',
-    },
-  },
-  {
-    version: '0.2.3-alpha.2',
-    adapter: 'dsh-alpha2-pi-ai',
-    menu: 'dsh-alpha2-model-selection',
-    settings: 'dsh-alpha2-model-settings',
-    peers: {
-      '@deepseek-ai/cordis': '4.2.0-alpha.1',
-      '@deepseek-ai/schemastery': '3.20.0-alpha.1',
-      // Do not float to newer prereleases with a different Cordis peer graph.
-      '@deepseek-ai/cordis-plugin-timer': '1.3.0-alpha.1',
-      '@deepseek-ai/cordis-plugin-loader': '1.2.0-alpha.1',
-      '@deepseek-ai/cordis-plugin-include': '1.2.0-alpha.1',
-      '@deepseek-ai/cordis-plugin-group': '1.2.0-alpha.1',
-    },
-    react: {
-      react: '18.3.1',
-      'react-dom': '18.3.1',
-      '@types/react': '18.3.28',
-      '@types/react-dom': '18.3.7',
-    },
-  },
-].map((target) => ({
-  node: '24.22.3',
-  nodeRange: '^24.22.3 || >=26.13.1',
-  ...target,
-}))
+  }
+})
 
 export const supportedDshVersions = compatibilityTargets.map(
   ({ version }) => version,
@@ -97,7 +79,11 @@ export const sourceAliases = compatibilityTargets.flatMap((target) =>
 export function compatibilityManifest(
   manifest,
   targets = compatibilityTargets,
+  baselineVersion = developmentBaseline,
 ) {
+  const baseline = targets.find((t) => t.version === baselineVersion)
+  if (!baseline)
+    throw new Error(`Missing development baseline ${baselineVersion}`)
   const versions = targets.map(({ version }) => version)
   const range = versions.join(' || ')
   const devDependencies = Object.fromEntries(
@@ -107,10 +93,10 @@ export function compatibilityManifest(
   )
   for (const name of Object.keys(devDependencies))
     if (name.startsWith('@deepseek-ai/dsh-'))
-      devDependencies[name] = versions[0]
-  Object.assign(devDependencies, targets[0].peers, targets[0].react)
-  for (const name of targets[0].fixturePackages ?? [])
-    devDependencies[name] = versions[0]
+      devDependencies[name] = baseline.version
+  Object.assign(devDependencies, baseline.peers, baseline.react)
+  for (const name of baseline.fixturePackages ?? [])
+    devDependencies[name] = baseline.version
   for (const target of targets)
     for (const [key, name] of Object.entries(nativePackages))
       if (target[key] !== name)
@@ -119,7 +105,7 @@ export function compatibilityManifest(
     ...manifest,
     engines: {
       ...manifest.engines,
-      node: targets[0].nodeRange,
+      node: baseline.nodeRange,
       dsh: range,
     },
     devDependencies,
