@@ -119,3 +119,36 @@ jobs:
           else
             npm publish ".generated/candidate/dsh-gpt-adapter-$VERSION.tgz" --access public --provenance --registry https://registry.npmjs.org/
           fi
+
+      - name: Sync and verify npmmirror
+        if: steps.version.outputs.release == 'true'
+        continue-on-error: true
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          mirror=https://registry.npmmirror.com/dsh-gpt-adapter
+          wait_for_version() {
+            for ((i=0; i<$2; i++)); do
+              if curl -fsS --max-time 10 "$1" | jq -e --arg v "$VERSION" \
+                '."dist-tags".latest == $v and .versions[$v].version == $v' >/dev/null; then
+                return 0
+              fi
+              if (( i+1 < $2 )); then sleep 15; fi
+            done
+            return 1
+          }
+          if ! wait_for_version https://registry.npmjs.org/dsh-gpt-adapter 9; then
+            echo "::warning::Cannot confirm npm latest=$VERSION; skipping mirror sync"
+          elif wait_for_version "$mirror" 1; then
+            echo "npmmirror already has latest=$VERSION"
+          else
+            if ! curl -fsS --max-time 15 -X PUT "$mirror/sync?publish=false&nodeps=true" | jq -e '.ok == true'; then
+              echo "::warning::npmmirror sync request not confirmed; checking availability anyway"
+            fi
+            if wait_for_version "$mirror" 21; then
+              echo "Verified npmmirror latest=$VERSION"
+            else
+              echo "::warning::Could not verify npmmirror latest=$VERSION before timeout"
+            fi
+          fi

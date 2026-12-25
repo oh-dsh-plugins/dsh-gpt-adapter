@@ -1,0 +1,48 @@
+name: Check DSH Market sync
+
+on:
+  schedule:
+    - cron: '37 */6 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    if: github.repository == 'oh-dsh-plugins/dsh-gpt-adapter'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare npm latest with the market and discovery index
+        shell: bash
+        run: |
+          fetch() { curl -fsSL --max-time 30 --retry 1 "$1"; }
+          fetch https://registry.npmjs.org/dsh-gpt-adapter > npm.json
+          fetch https://awesome-dsh-plugin.com/plugins.json > market.json
+          fetch https://cdn.jsdelivr.net/npm/dsh-plugin-catalog/index.json > catalog.json
+          node <<'JS'
+          const npm = require('./npm.json');
+          const market = require('./market.json').plugins;
+          const catalog = require('./catalog.json').plugins;
+          const version = npm['dist-tags'].latest;
+          const published = Date.parse(npm.time[version]);
+          const range = npm.versions[version].engines.dsh;
+          if (!Number.isFinite(published) || !range || published > Date.now()) {
+            throw new Error('Invalid npm publish time or missing engines.dsh');
+          }
+          const listing = market.find(p => p.npm === npm.name);
+          const entry = catalog.find(p => p.name === npm.name);
+          const indexed = entry?.versions.find(v => v.version === version);
+          const issues = [];
+          if (listing?.version !== version) issues.push('market version missing or stale');
+          if (!indexed) issues.push('release absent from discovery index');
+          else if (indexed.engines?.dsh !== range) issues.push('engines.dsh mismatch');
+          console.log({ version, range, published: npm.time[version], market: listing?.version,
+            indexed: entry?.versions.map(v => v.version), indexedRange: indexed?.engines?.dsh });
+          if (!issues.length) console.log('DSH Market is synchronized');
+          else if (Date.now() - published < 36 * 3600000) console.log('Waiting for sync:', issues);
+          else {
+            console.log('::error::DSH Market still out of sync after 36h: ' + issues.join('; '));
+            process.exitCode = 1;
+          }
+          JS
