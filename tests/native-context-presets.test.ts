@@ -745,8 +745,10 @@ function presetFixture(
   adapted: NativeSource,
   component: any,
   failRoot = false,
+  hotUpdate = false,
 ) {
   const generation = generationFixture(adapted)
+  if (hotUpdate) generation.runtime.entries.revisions.set('dsh-gpt-adapter', 'old')
   const entry = {
     component,
     module: nativePackageId,
@@ -1102,6 +1104,17 @@ describe.each(packages)('native Models entry (%s)', (packageName) => {
       expect(entry.component).toBe(original)
     },
   )
+
+  it('asks for a refresh instead of reporting a mismatch on hot update', async () => {
+    const original = () => null
+    const fixture = presetFixture(adapted, original, false, true)
+    const container = await fixture.render()
+    expect(fixture.entry.component).toBe(original)
+    expect(container.textContent).toContain('刷新页面以启用上下文预设')
+    expect(container.textContent).not.toContain('已核验版本不一致')
+    await act(async () => fixture.locale.setLocale('en'))
+    expect(container.textContent).toContain('refresh the page')
+  })
 
   it('keeps provider actions and speed registration available with localized preset feedback', async () => {
     const original = () => null

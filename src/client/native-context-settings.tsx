@@ -19,7 +19,8 @@ export function installNativeContextPresets(
   getModules: () => unknown,
 ) {
   const generation = nativeModelGeneration(getModules)
-  let unavailable = false
+  type Issue = false | 'nativeRefresh' | 'nativeMismatch' | 'nativeUnavailable'
+  let unavailable: Issue = false
   let disposed = false
   let installing = false
   const listeners = new Set<() => void>()
@@ -35,7 +36,7 @@ export function installNativeContextPresets(
   const getEnabled = () => !disposed
   let addresses: ReadonlyMap<string, ProviderEditorAddress> = new Map()
   const getAddresses = () => addresses
-  const publish = (next: boolean) => {
+  const publish = (next: Issue) => {
     if (unavailable === next || disposed) return
     unavailable = next
     notify()
@@ -73,12 +74,12 @@ export function installNativeContextPresets(
     )
       return
     if (current) restore()
-    if (
-      current ||
-      !generation.duringBoot() ||
-      typeof entry.component !== 'function'
-    ) {
-      publish(true)
+    if (current || !generation.duringBoot()) {
+      publish('nativeRefresh')
+      return
+    }
+    if (typeof entry.component !== 'function') {
+      publish('nativeMismatch')
       return
     }
     installing = true
@@ -90,7 +91,7 @@ export function installNativeContextPresets(
       )
     ) {
       installing = false
-      publish(true)
+      publish('nativeMismatch')
       return
     }
     function ModelsWithContextPresets(props: Record<string, unknown>) {
@@ -119,7 +120,7 @@ export function installNativeContextPresets(
         const owner = current
         if (!owner || owner.component !== ModelsWithContextPresets) return
         owner.mounts++
-        if (!disposed) publish(selected === original)
+        if (!disposed) publish(selected === original ? 'nativeUnavailable' : false)
         return () => {
           owner.mounts--
           if (disposed) queueMicrotask(restore)
@@ -153,7 +154,7 @@ export function installNativeContextPresets(
     } catch {
       if (entry.component === ModelsWithContextPresets)
         entry.component = original
-      publish(true)
+      publish('nativeUnavailable')
     } finally {
       installing = false
     }

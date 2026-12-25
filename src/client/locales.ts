@@ -225,6 +225,14 @@ const errors = {
     'invalid capability catalog model',
     '能力目录中的模型声明无效',
   ],
+  nativeRefresh: [
+    'To enable context presets, save your changes and refresh the page.',
+    '请先保存修改，再刷新页面以启用上下文预设。',
+  ],
+  nativeUnavailable: [
+    'Using native model settings; context presets cannot be installed. Save your changes and refresh the page to retry.',
+    '当前使用原生模型设置，无法安装上下文预设。请保存修改后刷新页面重试。',
+  ],
   nativeMismatch: [
     'Native model settings differ from the verified version; context presets cannot be installed',
     '原生模型设置组件与已核验版本不一致，无法安装上下文预设',

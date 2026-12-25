@@ -610,7 +610,7 @@ export function apply(ctx: Context): void {
         )}
         {presetsUnavailable && (
           <p className={styles.error} role="status">
-            {t('nativeMismatch')}
+            {t(presetsUnavailable)}
           </p>
         )}
         {error && (
